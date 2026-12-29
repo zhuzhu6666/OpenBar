@@ -2899,7 +2899,6 @@ var es = map[string]string{
 	"把图上的一组指标存下来，换个图表一点就全套加上。":                                          "Guarda los indicadores del gráfico y luego colócalos todos en otro gráfico con un solo clic.",
 	"暂无运行记录。在「设置」页选择策略并启动后，会显示在这里。":                                     "Aún no hay ejecuciones. Elige una estrategia en la pestaña Configuración e iníciala para verla aquí.",
 	"留空显示所有持仓；填写交易所原生品种代码则只显示该标的":                                       "Déjalo vacío para mostrar todas las posiciones; introduce un símbolo nativo del exchange para filtrar",
-	"连不上 MT5 桥接程序（%s）：先打开 MT5 并登录，再运行 mt5_bridge.py":                    "No se puede acceder al puente MT5 (%s): abre MT5, inicia sesión y ejecuta mt5_bridge.py",
 	"Twelve Data 不认这个 API Key，到「设置 › 数据源」里检查一下":                         "Twelve Data no acepta esta clave API: compruébala en Ajustes > Fuente de datos",
 	"request.security_lower_tf 的表达式不能返回集合或对象 ID":                        "La expresión de request.security_lower_tf no puede devolver colecciones ni ID de objetos",
 	"分钟、小时和指数不复权；通达信仅提供不复权数据":                                           "Las velas y los índices intradiarios no están ajustados. TDX sólo proporciona datos no ajustados",

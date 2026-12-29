@@ -37,6 +37,7 @@ type cell struct {
 	view             view
 	awayZoom         float32 // the chart's own zoom while on 分时: see ownZoom
 	glide            glide   // the mouse wheel's zoom or pan easing in
+	initialFit       bool
 	plotW, plotH     float32 // the candles' pane
 	boxH             float32 // the whole chart, the time axis too
 	dpi              float32 // the device pixels a DIP is, as the last frame drew it
@@ -52,6 +53,8 @@ type cell struct {
 	olderFails       int // how many pages in a row did not come
 	err              string
 	stream           int
+	streamErr        string
+	lastQuote        int64
 	drag             int // dragNone, dragChart…
 	dragX, dragY     float32
 	dragPane         int64  // the indicator whose pane, or its price axis, is dragged
@@ -156,7 +159,7 @@ func newCell(cs chartSettings, st style) *cell {
 		offset = *cs.Offset
 	}
 	return &cell{
-		symbol: cs.Symbol, interval: cs.Interval, indicators: cs.Indicators, compares: compares,
+		initialFit: market.IsCtrader(cs.Symbol) || market.IsMT5(cs.Symbol), symbol: cs.Symbol, interval: cs.Interval, indicators: cs.Indicators, compares: compares,
 		indCollapsed: cs.IndCollapsed, compareAutoPct: cs.CompareAutoPct,
 		view: view{spacing: zoom, offset: offset}, awayZoom: zoom,
 		scaleMode: st.Scale, homeShown: float32(st.RightBars),
@@ -246,7 +249,20 @@ func (a *application) historyChanged() {
 	}
 }
 
+func (a *application) fitInitialBars() {
+	if a.initialFit && a.plotW > 0 {
+		count := a.set.CtraderVisibleBars
+		if market.IsMT5(a.symbol) {
+			count = 250
+		} else if count <= 0 {
+			count = 250
+		}
+		a.view.spacing = max(minSpacing, min(a.widest(), a.plotW/(count+a.home())))
+		a.initialFit = false
+	}
+}
 func (a *application) syncChart() {
+	a.fitInitialBars()
 	a.loadOlder()
 	a.syncFootprint()
 	a.syncDerivs()
@@ -390,6 +406,7 @@ func (a *application) joinFeed(key string) bool {
 		} else {
 			a.bars = slices.Clone(peer.live())
 		}
+		a.streamErr, a.lastQuote = peer.streamErr, peer.lastQuote
 		a.atStart, a.err, a.stream = peer.atStart && peer.replay.ahead == nil, peer.err, peer.stream
 		a.funding, a.fundingOf = peer.funding, peer.fundingOf
 		a.loading = false

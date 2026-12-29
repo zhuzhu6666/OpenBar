@@ -74,7 +74,7 @@ OpenBar 在同一个全局搜索框（<kbd>⌘K</kbd> 或直接打字）和自�
 | **加密货币市值与占比** | `CRYPTOCAP:BTC.D`、`CRYPTOCAP:ETH.D`、`CRYPTOCAP:TOTAL`、`CRYPTOCAP:TOTAL2`、`CRYPTOCAP:TOTAL3` | CoinMarketCap 网页图表所用的接口，免密钥 | 5 分钟及更长周期，最早到 2013 年（ETH.D、TOTAL3 到 2020 年 10 月）；市值以十亿美元计。它不是公开承诺的接口，将来可能失效；没有 USDT.D 和 OTHERS |
 | **孟加拉达卡证券交易所** | `DSEBD:GP`、`DSEBD:BEXIMCO`、`DSEBD:DSEX`、`DSEBD:DS30` | [DSE Intelligence](https://stockchartbd.com/developers.php) 公开接口，数据源自 dsebd.org | 408 只股票和基金，以及 DSEX、DS30、DSES、CDSET 指数，塔卡计价；只有日线、周线、月线，从 2024 年 8 月开始，更新可能比交易所晚几小时到一天 |
 | **Exness 差价合约** | `EXNESS:XAUUSD`、`EXNESS:EURUSD`、`EXNESS:BTCUSD` | 你自己的 Exness 账户（Exness Trader API 1.0.2） | K 线最小 1 秒（`S1`/`S5`/`S15`），签名 WebSocket 实时 bid 报价；在「交易所 API」里配置账户 |
-| **MetaTrader 5** | `MT5:EURUSD`、`MT5:US30.cash`、`MT5:#AAPL` | 你自己的券商，经同一台 Windows 电脑上的 MT5 终端 | 券商的全部品种，MT5 自己的 K 线和实时 bid 报价；[要运行一个小的桥接程序](#metatrader-5) |
+| **MetaTrader 5** | MT5:XAUUSD+、MT5:EURUSD+ | Windows 上的 Bybit-Live-2 | [直连报价和 K 线](#metatrader-5) |
 | **本地历史** | `HIST:NQ`、`HIST:EURUSD` | [你自己的分钟线文件](#本地历史)，放在本机 | 文件有多早，图表和回放就能到多早；更长的周期都由分钟线合成。不是实时行情 |
 
 <details>
@@ -214,14 +214,9 @@ Binance 永续入场单的保护单在成交后另行提交。待保护记录保
 
 ### MetaTrader 5
 
-OpenBar 通过一个只读的 Python 小程序 [`mt5_bridge.py`](tools/mt5_bridge)，从同一台 Windows 电脑上的 MT5 终端读取你券商的行情。它只监听 `127.0.0.1`，拒绝网页访问，不会下单。
+Windows 版直连 Bybit-Live-2，无需 MT5 桌面终端或 Python 服务。首次设置或换账户时，在 Windows PowerShell 中运行 [Live2.ps1](tools/Live2.ps1)，独立核实自签名证书指纹后再输入投资者只读密码。Windows DPAPI 会为当前用户加密保存凭据。清除凭据时，请退出应用并删除 %LOCALAPPDATA%\OpenBar\Bybit-Live-2.dpapi。按 Ctrl+K，选择 MT5，搜索 XAUUSD+。
 
-1. 打开 MT5 并登录（模拟账户也可以），保持运行。
-2. 安装 [Python 3.12](https://www.python.org/downloads/)（64 位），然后运行 `pip install MetaTrader5 aiohttp tzdata`。
-3. 下载 [`mt5_bridge.py`](https://raw.githubusercontent.com/margbug01/OpenBar/main/tools/mt5_bridge/mt5_bridge.py)，运行 `python mt5_bridge.py`，窗口不要关。
-4. 在 OpenBar 里按 `Ctrl+K`，「交易所」选 **MT5**，再选品种。
-
-程序会从实时报价读出券商的服务器时间；休市时读不到，就用上次记住的，没有则按 UTC+2/+3（美国夏令时）算。K 线和 MT5 差几个小时的话，用 `--server-tz` 指定：`ny`（UTC+2/+3，美国夏令时）、`eu`（UTC+2/+3，欧洲夏令时）或固定时差如 `3`、`0`。
+手动交易时，在交易面板选择 MT5，填写 Bybit-Live-2 账户 ID 和交易密码。行情账户的投资者只读密码不能下单。该入口连接实盘，数量按手填写，每笔操作都要确认。若请求超时，请先向券商核对订单和持仓，再决定是否重试。
 
 ### 本地历史
 

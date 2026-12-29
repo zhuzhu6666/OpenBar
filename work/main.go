@@ -16,6 +16,7 @@ import (
 	_ "github.com/egoist/mygo/locales/zh-Hant"
 	"github.com/egoist/mygo/ui"
 
+	"candle/ctrader"
 	"candle/lang"
 	"candle/market"
 	"candle/secret"
@@ -28,6 +29,7 @@ func main() {
 	hideAppFiles()
 	file := settingsPath()
 	if file != "" {
+		ctrader.StartLog(filepath.Join(filepath.Dir(file), "logs"))
 		if vault = secret.System(filepath.Dir(file)); onDevice {
 			vault = secret.Memoize(deviceSecrets{})
 		}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"candle/trading"
 	"cmp"
 	"fmt"
 	"math"
@@ -400,14 +401,15 @@ func (a *application) toolbar(t *ui.Theme, k palette) {
 			ui.DynamicOn(modelValue(a, func() string { return a.set.Chart.Watchlist }).Get, func(string) { a.watchButton(t, k) })
 			a.gearButton(t, k)
 			type streamStatus struct {
-				state  int
-				replay bool
-				err    string
-				sym    string
-				feed   market.FeedMeta
+				state       int
+				quoteSecond int64
+				replay      bool
+				err         string
+				sym         string
+				feed        market.FeedMeta
 			}
 			ui.DynamicOn(modelValue(a, func() streamStatus {
-				return streamStatus{a.stream, a.replay.active, a.err, a.symbol, a.feedMeta(a.symbol)}
+				return streamStatus{a.stream, a.lastQuote / 1000, a.replay.active, a.err + a.streamErr, a.symbol, a.feedMeta(a.symbol)}
 			}).Get, func(streamStatus) {
 				a.status(t, k)
 			})
@@ -677,6 +679,25 @@ func (a *application) status(t *ui.Theme, k palette) {
 // feedTip says where sym's prices come from and, for a market late, why,
 // and that the user's own Twelve Data key would have it as it trades.
 func (a *application) feedTip(sym string) string {
+	if market.IsCtrader(sym) {
+		state := lang.T("账户未连接")
+		if cfg, ok := a.ctraderProfile(); ok {
+			if api := a.ctraderClients[trading.ProfileID(cfg)]; api != nil && api.Connected() {
+				state = lang.T("账户已认证")
+				if ms := api.LastResponseMS(); ms > 0 {
+					state += " · " + lang.F("最近请求 %d ms", ms)
+				}
+			}
+		}
+		tip := "cTrader · " + state
+		if a.lastQuote > 0 {
+			tip += " · " + lang.F("最近报价 %s", time.UnixMilli(a.lastQuote).Local().Format("15:04:05"))
+		}
+		if a.streamErr != "" {
+			tip += " · " + a.streamErr
+		}
+		return tip
+	}
 	m := a.feedMeta(sym)
 	src, mins := lang.T(m.Source), int(m.Delay.Minutes())
 	switch {
@@ -709,6 +730,8 @@ func (a *application) streamState(t *ui.Theme, k palette) (string, mygostyle.Col
 		text, col = lang.F("延迟 %d 分钟", int(a.delay().Minutes())), k.amber
 	case a.stream == live:
 		text, col = lang.T("实时"), paletteFor(t.Dark).up // green whichever way the bars are colored
+	case a.stream == subscribed:
+		text, col = lang.T("等待报价"), k.muted
 	case a.stream == reconnecting:
 		text, col = lang.T("重连中"), k.amber
 	}
@@ -817,6 +840,7 @@ func (a *application) chart(t *ui.Theme, k palette) {
 	ui.Watch(box.Size().Get, func(size, _ ui.Size) {
 		a.on(cl, func() {
 			a.plotW = size.Width - axisW
+			a.fitInitialBars()
 			a.seekPending()
 			a.syncChart()
 		})
@@ -1423,6 +1447,11 @@ func (a *application) chartMenu(m *ui.Menu, price float64, x, y float32) {
 func (a *application) resetView() {
 	a.glide = glide{}
 	a.view, a.scale = view{spacing: defaultView().spacing, offset: a.home()}, prices{}
+	a.initialFit = market.IsCtrader(a.symbol) || market.IsMT5(a.symbol)
+	if market.IsCtrader(a.symbol) {
+		a.set.CtraderVisibleBars = 0
+	}
+	a.fitInitialBars()
 	for _, pv := range a.paneViews {
 		pv.scale = prices{}
 	}
@@ -1545,6 +1574,11 @@ func (a *application) chartInput(ev ui.PointerEvent) bool {
 	return true
 }
 
+func (a *application) rememberBarCount() {
+	if market.IsCtrader(a.symbol) && a.view.spacing > 0 {
+		a.set.CtraderVisibleBars = max(1, a.plotW/a.view.spacing-a.home())
+	}
+}
 func (a *application) chartScroll(ev ui.ScrollEvent, now time.Time) bool {
 	sideways := math.Abs(float64(ev.DX)) > math.Abs(float64(ev.DY))
 	f := math.Pow(zoomPerNotch, float64(-ev.DY/notch))
@@ -1578,6 +1612,7 @@ func (a *application) chartZoom(x, y float32, f float64) bool {
 	switch {
 	case x <= a.plotW:
 		a.view.zoom(float32(f), x, a.plotW, n, a.widest())
+		a.rememberBarCount()
 		a.clampView(&a.view, a.plotW, n)
 	case y < a.plotH:
 		if !a.manualScale() {
@@ -1637,6 +1672,9 @@ func (a *application) glideStep(now time.Time, still bool) bool {
 	a.syncTime()
 	a.syncChart()
 	if done {
+		if dz != 0 {
+			a.rememberBarCount()
+		}
 		*g = glide{}
 		return false
 	}

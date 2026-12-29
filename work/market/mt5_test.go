@@ -1,97 +1,119 @@
 package market
 
 import (
+	"candle/mt5conn"
 	"context"
-	"encoding/json"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
-	"strings"
-	"sync"
+	"crypto/tls"
+	"github.com/voorz/mtapi"
+	"os"
 	"testing"
 	"time"
-
-	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 )
 
-// fakeBridge answers as mt5_bridge.py does; asked records each request's query.
-func fakeBridge(t *testing.T, asked *[]string) MT5 {
-	t.Helper()
-	var mu sync.Mutex
-	note := func(r *http.Request) {
-		mu.Lock()
-		*asked = append(*asked, r.URL.Path+"?"+r.URL.RawQuery)
-		mu.Unlock()
-	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/candles", func(w http.ResponseWriter, r *http.Request) {
-		note(r)
-		if r.URL.Query().Get("symbol") == "NOPE" {
-			w.WriteHeader(http.StatusNotFound)
-			w.Write([]byte(`{"error":"unknown symbol NOPE"}`))
-			return
-		}
-		w.Write([]byte(`{"candles":[
-			{"t":1000,"o":1,"h":2,"l":0.5,"c":1.5,"v":10},
-			{"t":2000,"o":1.5,"h":2.5,"l":1,"c":2,"v":20},
-			{"t":3000,"o":2,"h":3,"l":1.5,"c":2.5,"v":30}]}`))
-	})
-	mux.HandleFunc("/symbols", func(w http.ResponseWriter, r *http.Request) {
-		note(r)
-		w.Write([]byte(`{"symbols":[
-			{"name":"EURUSD.a","description":"Euro vs US Dollar","path":"Forex\\Majors\\EURUSD.a","digits":5,"tick_size":0.00001,"quote":"USD"},
-			{"name":"US30","description":"Dow Jones","path":"Indices\\US30","digits":1,"tick_size":0},
-			{"name":"Volatility 75 Index","description":"","path":"Synthetics\\Volatility 75 Index","digits":2,"tick_size":0.01},
-			{"name":"","description":"x"}]}`))
-	})
-	mux.HandleFunc("/symbol", func(w http.ResponseWriter, r *http.Request) {
-		note(r)
-		w.Write([]byte(`{"name":"EURUSD.a","description":"Euro vs US Dollar","digits":5,"tick_size":0.00001,"quote":"USD"}`))
-	})
-	mux.HandleFunc("/ws/bars", func(w http.ResponseWriter, r *http.Request) {
-		note(r)
-		c, err := websocket.Accept(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer c.CloseNow()
-		ctx := r.Context()
-		for _, m := range []string{
-			`{"t":1000,"o":1,"h":2,"l":0.5,"c":1.5,"v":10,"closed":false,"at":1100}`,
-			`{"t":1000,"o":1,"h":2,"l":0.5,"c":1.8,"v":11,"closed":true,"at":1200}`,
-			`{"t":2000,"o":1.8,"h":1.8,"l":1.8,"c":1.8,"v":1,"closed":false,"at":1300}`,
-		} {
-			var raw json.RawMessage = json.RawMessage(m)
-			if wsjson.Write(ctx, c, raw) != nil {
-				return
-			}
-		}
-		c.Close(websocket.StatusNormalClosure, "")
-	})
-	mux.HandleFunc("/ws/quotes", func(w http.ResponseWriter, r *http.Request) {
-		note(r)
-		c, err := websocket.Accept(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer c.CloseNow()
-		for _, m := range []string{
-			`{"s":"EURUSD.a","p":1.1,"o":1.0,"t":5}`,
-			`{"s":"US30","p":0,"o":0,"t":6}`, // no price: skipped
-			`{"s":"US30","p":40000.5,"o":39900,"t":7}`,
-		} {
-			if wsjson.Write(r.Context(), c, json.RawMessage(m)) != nil {
-				return
-			}
-		}
-		c.Close(websocket.StatusNormalClosure, "")
-	})
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	return MT5{Base: srv.URL}
+type fakeMT struct {
+	bars []mtapi.Candle
+	tf   mtapi.Timeframe
+	end  int64
+	sub  chan struct{}
 }
 
+func (f *fakeMT) CandlesUntil(_ context.Context, _ string, tf mtapi.Timeframe, _ int, end int64) ([]mtapi.Candle, error) {
+	f.tf = tf
+	f.end = end
+	return f.bars, nil
+}
+func (f *fakeMT) Subscribe(context.Context, ...string) error { close(f.sub); return nil }
+func testMT(f *fakeMT) MT5 {
+	s := &mtSession{client: f, symbols: map[string]mtapi.Symbol{"EURUSD": {Digits: 5, Currency: "USD", Description: "Euro"}}, watchers: make(map[chan mtapi.Quote]map[string]bool)}
+	s.offset.Store(7200)
+	return MT5{session: s}
+}
+func TestMT5Direct(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeMT{bars: []mtapi.Candle{{Timestamp: 7260, Close: 1, TickVolume: 40}, {Timestamp: 7320, Close: 2}}}
+	m := testMT(f)
+	b, e := m.Klines(ctx, "MT5:EURUSD", "5m", 60000, 1)
+	if e != nil || len(b) != 1 || b[0].T != 60000 || b[0].V != 40 || f.tf != 5 || f.end != 7260 {
+		t.Fatal(b, e)
+	}
+	list, e := m.List(ctx)
+	if e != nil || len(list) != 1 || list[0].Tick != 0.00001 {
+		t.Fatal(list, e)
+	}
+	if mt5conn.Verify(tls.ConnectionState{}) == nil {
+		t.Fatal("untrusted")
+	}
+	for iv, tf := range map[string]mtapi.Timeframe{"9h": mtapi.TFH1, "8h": 16392, "45m": 15, "7m": 1, "10m": 10} {
+		_, e = m.Klines(ctx, "MT5:EURUSD", iv, 0, 1)
+		if e != nil || f.tf != tf {
+			t.Fatal(iv, e, f.tf)
+		}
+	}
+}
+func TestMT5Watch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	f := &fakeMT{sub: make(chan struct{})}
+	m := testMT(f)
+	go func() {
+		<-f.sub
+		m.session.push(mtapi.Quote{Symbol: "EURUSD", Ask: 2})
+		m.session.push(mtapi.Quote{Symbol: "EURUSD", Bid: 1})
+	}()
+	var last float64
+	m.Watch(ctx, []string{"MT5:EURUSD"}, func(v Ticker) { last = v.Last; cancel() })
+	if last != 1 {
+		t.Fatal(last)
+	}
+}
+func TestMT5LiveDirect(t *testing.T) {
+	if os.Getenv("CANDLE_LIVE") != "1" {
+		t.Skip()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
+	defer cancel()
+	m := MT5{}
+	list, err := m.List(ctx)
+	if err != nil || len(list) == 0 {
+		t.Fatal(err)
+	}
+	const sym = "MT5:XAUUSD+"
+	info, e := m.Symbols(ctx, sym)
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Log(len(list), info)
+	for _, iv := range []string{"1m", "5m", "15m", "1h", "1d"} {
+		b, e := m.Klines(ctx, sym, iv, 0, 10)
+		if e != nil || len(b) == 0 {
+			t.Fatal(iv, e)
+		}
+		t.Log(iv, len(b), time.UnixMilli(b[len(b)-1].T), b[len(b)-1].C)
+	}
+	sc, stop := context.WithCancel(ctx)
+	defer stop()
+	n := 0
+	m.Stream(sc, sym, "1m", func(b Bar, _ bool, _ int64) {
+		n++
+		if n == 2 {
+			stop()
+		}
+	})
+	if n < 2 {
+		t.Fatal("no chart updates")
+	}
+	n = 0
+	m.Watch(ctx, []string{sym, "MT5:EURUSD+"}, func(v Ticker) {
+		n++
+		if n == 10 {
+			cancel()
+		}
+	})
+	if n < 10 {
+		t.Fatal("no ticks")
+	}
+	t.Log("chart and tick updates OK")
+}
 func TestMT5Names(t *testing.T) {
 	if !IsMT5("MT5:EURUSD.a") || IsMT5("EXNESS:EURUSD") || IsMT5("BTCUSDT") {
 		t.Fatal("IsMT5 mixes up markets")
@@ -109,154 +131,19 @@ func TestMT5Names(t *testing.T) {
 	}
 }
 
-func TestMT5Klines(t *testing.T) {
-	var asked []string
-	m := fakeBridge(t, &asked)
-	bars, err := m.Klines(context.Background(), "MT5:EURUSD.a", "5m", 2500, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The bridge sent 1000, 2000 and 3000; one opening after end is dropped.
-	if len(bars) != 2 || bars[0].T != 1000 || bars[1].T != 2000 || bars[1].C != 2 || bars[1].V != 20 {
-		t.Fatalf("bars = %+v", bars)
-	}
-	if len(asked) != 1 || !strings.Contains(asked[0], "symbol=EURUSD.a") || !strings.Contains(asked[0], "tf=M5") || !strings.Contains(asked[0], "to=2500") || !strings.Contains(asked[0], "count=10") {
-		t.Fatalf("asked %v", asked)
-	}
-	bars, err = m.Klines(context.Background(), "MT5:EURUSD.a", "1h", 0, 2)
-	if err != nil || len(bars) != 2 || bars[1].T != 3000 { // the newest two
-		t.Fatalf("newest: %+v, %v", bars, err)
-	}
-	if strings.Contains(asked[1], "to=") || !strings.Contains(asked[1], "tf=H1") {
-		t.Fatalf("a request for the newest sent %q", asked[1])
-	}
-}
-
-func TestMT5KlinesBuildsWhatTheTerminalLacks(t *testing.T) {
-	for _, tc := range []struct{ interval, tf string }{
-		{"10m", "M10"}, // the terminal has it
-		{"8h", "H8"},
-		{"7m", "M1"},   // made of 1-minute bars
-		{"45m", "M15"}, // made of 15-minute bars
-	} {
-		var asked []string
-		m := fakeBridge(t, &asked)
-		if _, err := m.Klines(context.Background(), "MT5:EURUSD.a", tc.interval, 0, 1); err != nil {
-			t.Fatalf("%s: %v", tc.interval, err)
-		}
-		if len(asked) == 0 || !strings.Contains(asked[0], "tf="+tc.tf+"&") && !strings.HasSuffix(asked[0], "tf="+tc.tf) {
-			t.Errorf("%s asked %v, want tf=%s", tc.interval, asked, tc.tf)
-		}
-	}
-}
-
-func TestMT5BridgeErrorsKeepTheirText(t *testing.T) {
-	var asked []string
-	m := fakeBridge(t, &asked)
-	_, err := m.Klines(context.Background(), "MT5:NOPE", "5m", 0, 1)
-	if err == nil || !strings.Contains(err.Error(), "unknown symbol NOPE") {
-		t.Fatalf("err = %v", err)
-	}
-}
-
-func TestMT5OfflineSaysHowToStartTheBridge(t *testing.T) {
-	m := MT5{Base: "http://127.0.0.1:1"}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	for name, err := range map[string]error{
-		"klines": func() error { _, err := m.Klines(ctx, "MT5:EURUSD", "5m", 0, 1); return err }(),
-		"list":   func() error { _, err := MT5List(ctx, m); return err }(),
-		"watch":  m.Watch(ctx, []string{"MT5:EURUSD"}, func(Ticker) {}),
-		"stream": m.Stream(ctx, "MT5:EURUSD", "5m", func(Bar, bool, int64) {}),
-	} {
-		if err == nil || !strings.Contains(err.Error(), "mt5_bridge.py") {
-			t.Errorf("%s: err = %v", name, err)
-		}
-	}
-}
-
-func TestMT5Stream(t *testing.T) {
-	var asked []string
-	m := fakeBridge(t, &asked)
-	type got struct {
-		bar    Bar
-		closed bool
-		at     int64
-	}
-	var seen []got
-	err := m.Stream(context.Background(), "MT5:EURUSD.a", "5m", func(b Bar, closed bool, at int64) { seen = append(seen, got{b, closed, at}) })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(seen) != 3 || seen[0].closed || !seen[1].closed || seen[2].closed {
-		t.Fatalf("seen = %+v", seen)
-	}
-	if seen[1].bar.T != 1000 || seen[1].bar.C != 1.8 || seen[2].bar.T != 2000 || seen[1].at != 1200 {
-		t.Fatalf("seen = %+v", seen)
-	}
-	if !strings.Contains(asked[0], "symbol=EURUSD.a") || !strings.Contains(asked[0], "tf=M5") {
-		t.Fatalf("asked %v", asked)
-	}
-}
-
-func TestMT5Watch(t *testing.T) {
-	var asked []string
-	m := fakeBridge(t, &asked)
-	var ticks []Ticker
-	err := m.Watch(context.Background(), []string{"MT5:EURUSD.a", "MT5:US30"}, func(tk Ticker) { ticks = append(ticks, tk) })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(ticks) != 2 || ticks[0] != (Ticker{Symbol: "MT5:EURUSD.a", Open: 1.0, Last: 1.1}) || ticks[1].Symbol != "MT5:US30" || ticks[1].Last != 40000.5 {
-		t.Fatalf("ticks = %+v", ticks)
-	}
-	if !strings.Contains(asked[0], "symbols=EURUSD.a%2CUS30") {
-		t.Fatalf("asked %v", asked)
-	}
-}
-
-func TestMT5ListAndSymbols(t *testing.T) {
-	var asked []string
-	m := fakeBridge(t, &asked)
-	list, err := MT5List(context.Background(), m)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(list) != 3 || list[2].ID != "MT5:Volatility 75 Index" { // Deriv's names have spaces
-		t.Fatalf("list = %+v", list)
-	}
-	eur, us30 := list[0], list[1]
-	if eur.ID != "MT5:EURUSD.a" || eur.Code != "EURUSD.a" || eur.Name != "Euro vs US Dollar" || eur.Venue != "MT5" || eur.Tick != 0.00001 || eur.Alias != "Forex Majors EURUSD.a" {
-		t.Fatalf("eur = %+v", eur)
-	}
-	if us30.Tick != 0.1 { // no tick size: a step of its digits
-		t.Fatalf("us30 tick = %v", us30.Tick)
-	}
-	syms, err := m.Symbols(context.Background(), "MT5:EURUSD.a")
-	if err != nil || len(syms) != 1 || syms[0].Name != "MT5:EURUSD.a" || syms[0].Base != "EURUSD.a" || syms[0].Quote != "USD" || syms[0].Tick != 0.00001 {
-		t.Fatalf("syms = %+v, %v", syms, err)
-	}
-}
-
-// serveMT5 answers every request for candles with these opens, UTC.
-func serveMT5(t *testing.T, opens ...string) (m MT5, at func(string) int64) {
-	t.Helper()
-	at = func(s string) int64 {
-		x, err := time.Parse("2006-01-02 15:04", s)
-		if err != nil {
-			t.Fatal(err)
+func serveMT5(t *testing.T, opens ...string) (MT5, func(string) int64) {
+	at := func(d string) int64 {
+		x, e := time.Parse("2006-01-02 15:04", d)
+		if e != nil {
+			t.Fatal(e)
 		}
 		return x.UnixMilli()
 	}
-	var bars []string
-	for i, s := range opens {
-		bars = append(bars, fmt.Sprintf(`{"t":%d,"o":%d,"h":99,"l":1,"c":1,"v":1}`, at(s), i+1))
+	f := &fakeMT{}
+	for i, d := range opens {
+		f.bars = append(f.bars, mtapi.Candle{Timestamp: at(d)/1000 + 7200, Open: float64(i + 1), High: 99, Low: 1, Close: 1, TickVolume: 1})
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, `{"candles":[%s]}`, strings.Join(bars, ","))
-	}))
-	t.Cleanup(srv.Close)
-	return MT5{Base: srv.URL}, at
+	return testMT(f), at
 }
 
 // A broker's day turns at 21:00 or 22:00 UTC the evening before, so its
@@ -290,18 +177,5 @@ func TestMT5LongBarsGoByTheBrokersDays(t *testing.T) {
 				break
 			}
 		}
-	}
-}
-
-// Hours the terminal lacks are made of its 1-hour bars: its longer ones open
-// by the broker's day, across the edges of ours.
-func TestMT5HoursAreMadeOfHours(t *testing.T) {
-	var asked []string
-	m := fakeBridge(t, &asked)
-	if _, err := m.Klines(context.Background(), "MT5:EURUSD.a", "9h", 0, 1); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(asked[0], "tf=H1") {
-		t.Fatalf("9h asked %v, want 1-hour bars", asked)
 	}
 }

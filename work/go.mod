@@ -19,4 +19,7 @@ require (
 	github.com/ebitengine/purego v0.11.1 // indirect
 	github.com/go-text/typesetting v0.3.5 // indirect
 	github.com/vmihailenco/tagparser/v2 v2.0.0 // indirect
+	github.com/voorz/mtapi v0.0.0-20261110095339-5fa9cb411aad
 )
+
+replace github.com/voorz/mtapi => ./thirdparty/mtapi

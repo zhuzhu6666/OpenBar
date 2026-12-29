@@ -28,6 +28,8 @@ const (
 	CoinbaseInt   Exchange = "coinbaseint"   // Coinbase International Exchange (Deribit gateway), perpetuals only
 	KrakenFutures Exchange = "krakenfutures" // Kraken Derivatives (Futures), contracts only
 	Exness        Exchange = "exness"        // Exness Trader API 1.0.2: CFDs in lots, hedged positions
+	MT5           Exchange = "mt5"
+	Ctrader       Exchange = "ctrader" // cTrader Open API: CFDs in lots, per-position IDs
 	Spot          Market   = "spot"
 	Perpetual     Market   = "perpetual"
 )
@@ -47,7 +49,10 @@ type Config struct {
 	APIKey      string `json:"-"`
 	Secret      string `json:"-"`
 	Passphrase  string `json:"-"`
-	Demo        bool
+	// AccessToken and RefreshToken are a cTrader account's Open API tokens;
+	// APIKey and Secret carry its Client ID and Client Secret.
+	AccessToken, RefreshToken string `json:"-"`
+	Demo                      bool
 	// Gateway and AccountID are an Exness account's: the Gateway host Key
 	// Management shows, and the trading account's number.
 	Gateway, AccountID string `json:",omitempty"`
@@ -70,6 +75,10 @@ type Order struct {
 	Algo            bool
 }
 type Position struct {
+	StopLoss, TakeProfit                                                                 string
+	QuoteCurrency                                                                        string
+	Units                                                                                float64
+	TrailingStop                                                                         bool
 	ID                                                                                   string // the venue's own, where positions have one (Exness)
 	Symbol, Side, Amount, EntryPrice, MarkPrice, UnrealizedPnL, MarginMode, PositionSide string
 	Leverage, LiquidationPrice                                                           string
@@ -226,7 +235,7 @@ func SupportedMarkets(ex Exchange) []Market {
 	switch ex {
 	case Coinbase, Kraken:
 		return []Market{Spot}
-	case CoinbaseInt, KrakenFutures, Exness:
+	case CoinbaseInt, KrakenFutures, Exness, Ctrader, MT5:
 		return []Market{Perpetual}
 	case Hyperliquid:
 		return []Market{Spot, Perpetual}
@@ -299,8 +308,14 @@ func (c Config) Validate() error {
 		}
 		return errors.New("Unsupported market")
 	}
+	if c.Exchange == MT5 {
+		return validateMT5(c)
+	}
 	if c.Exchange == Exness {
 		return exnessCreds(c).Validate()
+	}
+	if c.Exchange == Ctrader {
+		return ctraderCreds(c).Validate()
 	}
 	if strings.TrimSpace(c.APIKey) == "" || strings.TrimSpace(c.Secret) == "" {
 		return errors.New("API key and secret are required")
@@ -309,7 +324,7 @@ func (c Config) Validate() error {
 	// Bybit/Gate/Kraken/Coinbase/CoinbaseInt/KrakenFutures use key+secret only.
 	// Hyperliquid is a wallet-signing DEX: APIKey carries the wallet address
 	// and Secret the private key; none of these uses a passphrase.
-	if c.Exchange != Binance && c.Exchange != Bybit && c.Exchange != Gate && c.Exchange != Hyperliquid && c.Exchange != Coinbase && c.Exchange != Kraken && c.Exchange != CoinbaseInt && c.Exchange != KrakenFutures && strings.TrimSpace(c.Passphrase) == "" {
+	if c.Exchange != Binance && c.Exchange != Bybit && c.Exchange != Gate && c.Exchange != Hyperliquid && c.Exchange != Coinbase && c.Exchange != Kraken && c.Exchange != CoinbaseInt && c.Exchange != KrakenFutures && c.Exchange != Ctrader && strings.TrimSpace(c.Passphrase) == "" {
 		return errors.New("Passphrase is required")
 	}
 	if c.Exchange == Hyperliquid {
@@ -343,9 +358,21 @@ func (c Config) Validate() error {
 }
 
 func (c *Client) validateSymbol(symbol string) error {
+	if c.cfg.Exchange == MT5 {
+		if !mtName.MatchString(symbol) {
+			return errors.New("Invalid MT5 symbol")
+		}
+		return nil
+	}
 	if c.cfg.Exchange == Exness { // the account's own codes: XAUUSD, XAUUSDm
 		if !exnessSymbol.MatchString(symbol) {
 			return errors.New("Enter an Exness instrument such as XAUUSD")
+		}
+		return nil
+	}
+	if c.cfg.Exchange == Ctrader { // the account's own codes: EURUSD, XAUUSD
+		if !ctraderSymbol.MatchString(symbol) {
+			return errors.New("Enter a cTrader instrument such as EURUSD")
 		}
 		return nil
 	}
@@ -424,7 +451,7 @@ func (c *Client) validateOrder(r OrderRequest) error {
 	if r.Side != "buy" && r.Side != "sell" {
 		return errors.New("Side must be buy or sell")
 	}
-	if r.Type != "market" && r.Type != "limit" && !(c.cfg.Exchange == Exness && r.Type == "stop") {
+	if r.Type != "market" && r.Type != "limit" && !((c.cfg.Exchange == Exness || c.cfg.Exchange == Ctrader || c.cfg.Exchange == MT5) && r.Type == "stop") {
 		return errors.New("Order type must be market or limit")
 	}
 	if !positive(r.Amount) {
@@ -496,6 +523,10 @@ func (c *Client) Place(ctx context.Context, r OrderRequest) (Order, error) {
 		return c.krakenFuturesPlace(ctx, r)
 	case Exness:
 		return c.exnessPlace(ctx, r)
+	case MT5:
+		return c.mtPlace(ctx, r)
+	case Ctrader:
+		return c.ctraderPlace(ctx, r)
 	default:
 		if c.cfg.AccountMode == "unified" {
 			return c.utaPlace(ctx, r)
@@ -533,8 +564,14 @@ func (c *Client) currentPosition(ctx context.Context, p Position) (Position, err
 }
 
 func (c *Client) Close(ctx context.Context, p Position) (Order, error) {
+	if c.cfg.Exchange == MT5 {
+		return c.mtClose(ctx, p)
+	}
 	if c.cfg.Exchange == Exness { // by the position's own ID
 		return c.exnessClose(ctx, p)
+	}
+	if c.cfg.Exchange == Ctrader {
+		return c.ctraderClose(ctx, p)
 	}
 	p, e := c.currentPosition(ctx, p)
 	if e != nil {
@@ -562,8 +599,14 @@ func (c *Client) ProtectWithClientIDs(ctx context.Context, p Position, stopLoss,
 	if stopLoss != "" && takeProfit != "" && stopLossID != "" && stopLossID == takeProfitID {
 		return nil, errors.New("Stop loss and take profit must use distinct client IDs")
 	}
+	if c.cfg.Exchange == MT5 {
+		return c.mtProtect(ctx, p, stopLoss, takeProfit)
+	}
 	if c.cfg.Exchange == Exness { // one sltp order per position
 		return c.exnessProtect(ctx, p, stopLoss, takeProfit)
+	}
+	if c.cfg.Exchange == Ctrader { // stop loss and take profit live on the position
+		return c.ctraderProtect(ctx, p, stopLoss, takeProfit)
 	}
 	if stopLoss == "" && takeProfit == "" {
 		return nil, errors.New("Enter a stop loss or take profit")

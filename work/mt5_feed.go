@@ -1,9 +1,7 @@
 package main
 
 import (
-	"cmp"
 	"context"
-	"os"
 	"slices"
 	"time"
 
@@ -14,28 +12,21 @@ import (
 	"candle/market"
 )
 
-// The MetaTrader 5 terminal's market data is read through mt5_bridge.py
-// (tools/mt5_bridge), which runs on the same computer and answers on
-// localhost. The bridge is at market.MT5DefaultBase unless OPENBAR_MT5_URL
-// says otherwise. Nothing of the terminal's account is kept here: the bridge
-// has the terminal's quotes and candles only.
-
-const mt5Guide = "https://github.com/margbug01/OpenBar/tree/main/tools/mt5_bridge"
-
-// mt5Feed is the feed of the MT5: markets.
-func (a *application) mt5Feed() market.MT5 {
-	return market.MT5{Base: cmp.Or(os.Getenv("OPENBAR_MT5_URL"), market.MT5DefaultBase)}
+type mt5Source interface {
+	market.Feed
+	List(context.Context) ([]market.Instrument, error)
 }
 
-// wantsMT5 is whether the user has an MT5 terminal to search: MT5 is the
-// exchange picked in the search, or one of its markets is followed. Few
-// have one, so nobody else's OpenBar looks for the bridge.
+func (a *application) mt5Feed() mt5Source {
+	if a.mt5Source != nil {
+		return a.mt5Source
+	}
+	return market.MT5{}
+}
 func (a *application) wantsMT5() bool {
 	return a.set.SearchExchange == "MT5" || slices.ContainsFunc(a.quotedSymbols(), market.IsMT5)
 }
 
-// loadMT5 reads the terminal's symbols, for the search. It asks each time
-// the search opens, as the terminal may be on another account by then.
 func (a *application) loadMT5() {
 	if a.mt5Loading || !a.wantsMT5() {
 		return
@@ -44,7 +35,7 @@ func (a *application) loadMT5() {
 	a.mt5Loading, a.mt5Err = true, ""
 	a.spawn(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		list, err := market.MT5List(ctx, feed)
+		list, err := feed.List(ctx)
 		cancel()
 		a.post(func() {
 			defer a.publishUI()
@@ -80,7 +71,6 @@ func (a *application) mt5Note(t *ui.Theme) {
 				a.loadMT5()
 				a.publishUI()
 			})
-			ui.Link(lang.T("设置教程"), mt5Guide)
 		})
 	})
 }

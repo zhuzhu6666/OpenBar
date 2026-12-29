@@ -17,6 +17,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"candle/ctrader"
 	"candle/lang"
 	"candle/market"
 )
@@ -26,6 +27,7 @@ const (
 	connecting = iota
 	live
 	reconnecting
+	subscribed
 )
 
 // What the pointer drags.
@@ -156,16 +158,23 @@ type application struct {
 	exnessList    []market.Instrument
 	exnessByID    map[string]int
 	exnessLoading bool
-	exnessGen     int                 // grows as the account changes; a load from before it is dropped
-	bqList        []market.Instrument // biquote's markets, quoted in the last week
-	bqByID        map[string]int      // where in bqList each ID is
-	bqKinds       map[string]string   // each of them's section in the search: bq_forex…
-	bqLoading     bool
-	bqFailed      time.Time // when the list last did not come
-	bqFetch       func(context.Context) ([]byte, error)
+	exnessGen     int // grows as the account changes; a load from before it is dropped
+	// ctraderList are the instruments the cTrader trading account may trade,
+	// read through cTrader Open API: see ctrader_feed.go.
+	ctraderList    []market.Instrument
+	ctraderByID    map[string]int
+	ctraderLoading bool
+	ctraderGen     int                        // grows as the account changes; a load from before it is dropped
+	ctraderClients map[string]*ctrader.Client // one shared Open API client per cTrader account
+	ctraderErr     string                     // why the cTrader instruments could not be read, for the account dialog
+	bqList         []market.Instrument        // biquote's markets, quoted in the last week
+	bqByID         map[string]int             // where in bqList each ID is
+	bqKinds        map[string]string          // each of them's section in the search: bq_forex…
+	bqLoading      bool
+	bqFailed       time.Time // when the list last did not come
+	bqFetch        func(context.Context) ([]byte, error)
 
-	// mt5List are the symbols of the MetaTrader 5 terminal, read through its
-	// bridge: see mt5_feed.go.
+	mt5Source  mt5Source
 	mt5List    []market.Instrument
 	mt5ByID    map[string]int
 	mt5Loading bool
@@ -586,6 +595,7 @@ func (a *application) start() {
 	a.loadOanda()
 	a.loadBiquote()
 	a.loadExness()
+	a.loadCtrader()
 	a.loadIcons(false)
 	a.spawn(a.syncClock)
 	a.spawn(a.watchListAlerts)
@@ -834,7 +844,11 @@ func (a *application) open(sym, iv string) {
 	}
 	a.awayZoom = a.ownZoom()
 	a.view.spacing = a.awayZoom
+	if sym != a.symbol {
+		a.initialFit = market.IsCtrader(sym) || market.IsMT5(sym)
+	}
 	a.symbol, a.interval = sym, iv
+	a.streamErr, a.lastQuote = "", 0
 	a.bars, a.loading, a.older, a.atStart, a.err, a.stream, a.drag = nil, true, false, false, "", connecting, dragNone
 	a.replay, a.ruler, a.glide = replay, ruler{}, glide{}
 	// Held, the axis is fixed with no range yet: the first frame with bars gives it.
@@ -946,6 +960,26 @@ const (
 	fullPageBars  = 1000
 )
 
+// pageSizeFor is the number of bars one history page asks for. MT5 can serve
+// its protocol ceiling in a single request; other feeds keep the existing
+// page sizes so their caching and provider limits stay unchanged.
+func pageSizeFor(feed market.Feed, fallback int) int {
+	if f, ok := feed.(interface{ PageSize() int }); ok {
+		if n := f.PageSize(); n > 0 {
+			return n
+		}
+	}
+	return fallback
+}
+
+// shortPageIsStart tells whether a short response really means the feed has no
+// older bars. MT5's command-11 window can include weekends, market closures or
+// missing bars, so a non-empty short page does not prove the beginning of
+// history. An empty page remains a definitive end.
+func shortPageIsStart(symbol string, n int) bool {
+	return n == 0 || !market.IsMT5(symbol)
+}
+
 // feed loads the newest page, then follows the live bar, reconnecting with a
 // growing pause and filling in what it missed meanwhile, for the cells f
 // feeds. A first page that does not come ends it, and the next cell to
@@ -954,8 +988,9 @@ func (a *application) feed(ctx context.Context, f *sharedFeed, feed market.Feed,
 	if needInfo {
 		go a.lookup(ctx, []string{sym})
 	}
+	pageBars := pageSizeFor(a.feedOf(sym), firstPageBars)
 	previewed := false
-	bars, err := initialKlines(ctx, feed, sym, iv, firstPageBars, func(cached []market.Bar) {
+	bars, err := initialKlines(ctx, feed, sym, iv, pageBars, func(cached []market.Bar) {
 		previewed = true
 		a.postStream(sym, nil, func() {
 			f.preview = true
@@ -965,7 +1000,7 @@ func (a *application) feed(ctx context.Context, f *sharedFeed, feed market.Feed,
 				if a.replay.restoring() { // its cut waits for the live bars: the cached go past it
 					return
 				}
-				a.bars, a.loading, a.atStart = page.bars, false, len(cached) < firstPageBars
+				a.bars, a.loading, a.atStart = page.bars, false, len(cached) < pageBars && shortPageIsStart(sym, len(cached))
 				a.historyChanged()
 			})
 		})
@@ -983,7 +1018,12 @@ func (a *application) feed(ctx context.Context, f *sharedFeed, feed market.Feed,
 	initialBars, initialErr := bars, err
 	a.postStream(sym, nil, func() {
 		if previewed && initialErr != nil && len(initialBars) == 0 {
-			a.each(f, func() { a.stream = reconnecting })
+			a.each(f, func() {
+				a.stream = reconnecting
+				if market.IsCtrader(sym) {
+					a.streamErr = shorten(errText(initialErr), 160)
+				}
+			})
 			return
 		}
 		if initialErr != nil && len(initialBars) == 0 && a.feeds[f.key] == f {
@@ -1003,7 +1043,7 @@ func (a *application) feed(ctx context.Context, f *sharedFeed, feed market.Feed,
 					return
 				}
 			}
-			a.feedPage, a.bars, a.atStart = page, page.bars, initialErr == nil && len(initialBars) < firstPageBars
+			a.feedPage, a.bars, a.atStart = page, page.bars, initialErr == nil && len(initialBars) < pageBars && shortPageIsStart(sym, len(initialBars))
 			a.resumeReplay()
 			a.historyChanged()
 			if initialErr == nil && a.trades() {
@@ -1023,7 +1063,7 @@ func (a *application) feed(ctx context.Context, f *sharedFeed, feed market.Feed,
 			return
 		case <-time.After(wait):
 		}
-		bars, err = initialKlines(ctx, feed, sym, iv, firstPageBars, nil)
+		bars, err = initialKlines(ctx, feed, sym, iv, pageBars, nil)
 		if ctx.Err() != nil {
 			return
 		}
@@ -1038,13 +1078,30 @@ func (a *application) feed(ctx context.Context, f *sharedFeed, feed market.Feed,
 	pause := time.Second
 	for {
 		heard := false
-		feed.Stream(ctx, sym, iv, func(bar market.Bar, closed bool, _ int64) {
+		streamCtx := ctx
+		if market.IsCtrader(sym) {
+			streamCtx = market.WithCtraderReady(ctx, func() {
+				a.postStream(sym, nil, func() {
+					a.each(f, func() {
+						if a.stream != live {
+							a.stream = subscribed
+						}
+						a.streamErr = ""
+					})
+				})
+			})
+		}
+		streamErr := feed.Stream(streamCtx, sym, iv, func(bar market.Bar, closed bool, at int64) {
 			heard = true
 			a.postStream(sym, nil, func() {
 				a.receiveBars(f, []market.Bar{bar}, false)
 				var liveBars []market.Bar
 				a.each(f, func() {
 					a.stream = live
+					if market.IsCtrader(sym) {
+						a.lastQuote = at
+						a.streamErr = ""
+					}
 					if a.trades() {
 						a.strategySignalHook()
 					}
@@ -1071,7 +1128,12 @@ func (a *application) feed(ctx context.Context, f *sharedFeed, feed market.Feed,
 			pause = time.Second
 		}
 		a.postStream(sym, nil, func() {
-			a.each(f, func() { a.stream = reconnecting })
+			a.each(f, func() {
+				a.stream = reconnecting
+				if market.IsCtrader(sym) && streamErr != nil {
+					a.streamErr = shorten(errText(streamErr), 160)
+				}
+			})
 		})
 		select {
 		case <-ctx.Done():
@@ -1079,7 +1141,7 @@ func (a *application) feed(ctx context.Context, f *sharedFeed, feed market.Feed,
 		case <-time.After(pause):
 		}
 		pause = min(pause*2, 30*time.Second)
-		got, err := initialKlines(ctx, feed, sym, iv, fullPageBars, nil)
+		got, err := initialKlines(ctx, feed, sym, iv, pageSizeFor(a.feedOf(sym), fullPageBars), nil)
 		if len(got) > 0 {
 			a.postStream(sym, nil, func() {
 				a.receiveBars(f, got, true)
@@ -1142,10 +1204,6 @@ func (a *application) receiveBars(f *sharedFeed, got []market.Bar, refetch bool)
 			}
 		}
 	}
-	pageSize := fullPageBars
-	if f.preview {
-		pageSize = firstPageBars
-	}
 	f.revision++
 	reset := false
 	defer func() {
@@ -1155,6 +1213,10 @@ func (a *application) receiveBars(f *sharedFeed, got []market.Bar, refetch bool)
 	}()
 	for _, c := range f.cells {
 		a.on(c, func() {
+			pageSize := pageSizeFor(a.feedOf(c.symbol), fullPageBars)
+			if f.preview {
+				pageSize = pageSizeFor(a.feedOf(c.symbol), firstPageBars)
+			}
 			p := c.feedPage
 			if p == nil && !refetch {
 				a.addBars(got)
@@ -1168,12 +1230,12 @@ func (a *application) receiveBars(f *sharedFeed, got []market.Bar, refetch bool)
 				case c.replay.ahead != nil: // the replay's own bars are far back
 					c.replay.ahead = p.bars
 				case p.reset && c.replay.restoring(): // a timeframe switched to in a replay
-					c.replay.full, c.atStart = p.bars, len(got) < pageSize
+					c.replay.full, c.atStart = p.bars, len(got) < pageSize && shortPageIsStart(c.symbol, len(got))
 					a.restoreReplay()
 				case p.reset:
 					reset = reset || c.replay.active
 					c.replay, c.glide = replayState{}, glide{}
-					c.bars, c.atStart, c.view.offset = p.bars, len(got) < pageSize, a.margin()
+					c.bars, c.atStart, c.view.offset = p.bars, len(got) < pageSize && shortPageIsStart(c.symbol, len(got)), a.margin()
 				case c.replay.active:
 					c.replay.full = p.bars
 					a.restoreReplay()
@@ -1258,13 +1320,18 @@ func (a *application) loadOlder() {
 	}
 	v := a.view
 	a.clampView(&v, a.plotW, n)
-	if from, _ := v.span(a.plotW, n); from > 200 && !a.wantsOlder() {
+	trigger := 200
+	if market.IsCtrader(a.symbol) {
+		trigger = 35
+	}
+	if from, _ := v.span(a.plotW, n); from > trigger && !a.wantsOlder() {
 		return
 	}
 	a.older = true
 	c, ctx, gen, sym, iv, end, feed := a.cell, a.ctx, a.gen, a.symbol, a.interval, a.bars[0].T-1, a.barFeed(a.symbol)
+	pageBars := pageSizeFor(a.feedOf(sym), olderPageSize(sym))
 	a.spawn(func() {
-		got, err := feed.Klines(ctx, sym, iv, end, fullPageBars)
+		got, err := feed.Klines(ctx, sym, iv, end, pageBars)
 		a.postStream(sym, c, func() {
 			if gen != c.gen {
 				return
@@ -1276,16 +1343,29 @@ func (a *application) loadOlder() {
 					a.historyChanged()
 					return
 				}
-				a.olderCame(got, err)
+				a.olderCamePage(got, err, pageBars)
 
 			})
 		})
 	})
 }
 
-// olderCame puts the page before the first bar in front of it, a replay's cut
-// moving along.
+func olderPageSize(symbol string) int {
+	if market.IsCtrader(symbol) {
+		return firstPageBars
+	}
+	return fullPageBars
+}
+
+// olderCame puts a page before the first bar in front of it, using the page
+// size the symbol's feed would ask for.
 func (a *application) olderCame(got []market.Bar, err error) {
+	a.olderCamePage(got, err, olderPageSize(a.symbol))
+}
+
+// olderCamePage puts a page before the first bar in front of it, a replay's
+// cut moving along. pageSize is the number of bars the request asked for.
+func (a *application) olderCamePage(got []market.Bar, err error, pageSize int) {
 	a.older = false
 	if err == nil || len(got) > 0 {
 		defer a.historyChanged()
@@ -1301,7 +1381,7 @@ func (a *application) olderCame(got []market.Bar, err error) {
 	} else {
 		a.olderFails = 0
 	}
-	a.atStart = err == nil && len(got) < fullPageBars
+	a.atStart = err == nil && len(got) < pageSize && shortPageIsStart(a.symbol, len(got))
 	if bars := a.loaded(); len(bars) > 0 {
 		got = got[:sort.Search(len(got), func(i int) bool { return got[i].T >= bars[0].T })]
 	}
@@ -1454,7 +1534,7 @@ func (a *application) foundFor(query string) *foundCache {
 	if !f.done || f.q != typed || f.gen != a.searchGen || !slices.Equal(f.watch, watch) {
 		pairs := slices.Concat(a.all, a.perps, a.others)
 		if q == "" {
-			hits := browseHits(pairs, watch, a.oandaList, a.bqList, a.exnessList, a.mt5List)
+			hits := browseHits(pairs, watch, a.oandaList, a.bqList, a.exnessList, a.ctraderList, a.mt5List)
 			*f = foundCache{done: true, gen: a.searchGen, watch: slices.Clone(watch), hits: hits, groups: groupHits(hits, a.oandaKinds, a.bqKinds)}
 			return f
 		}
@@ -1469,7 +1549,7 @@ func (a *application) foundFor(query string) *foundCache {
 			in.Alias = q // found by the ticker as it was written
 			local = slices.Concat(local, []market.Instrument{in})
 		}
-		hits := searchAll(q, pairs, slices.Concat(local, a.oandaList, a.bqList, a.exnessList, a.mt5List, a.history().Markets(), a.taiwan.list, a.nse.list, a.psx.list, a.moex.list, a.saudi.list, market.Dhaka), a.stocksFor(q), a.zhFound[q], math.MaxInt)
+		hits := searchAll(q, pairs, slices.Concat(local, a.oandaList, a.bqList, a.exnessList, a.ctraderList, a.mt5List, a.history().Markets(), a.taiwan.list, a.nse.list, a.psx.list, a.moex.list, a.saudi.list, market.Dhaka), a.stocksFor(q), a.zhFound[q], math.MaxInt)
 		if typed != q { // 台積電, as Taipei lists it, before New York's
 			slices.SortStableFunc(hits, func(x, y market.Ticker) int { return a.taiwanNamed(y.Symbol, typed) - a.taiwanNamed(x.Symbol, typed) })
 		}
@@ -1944,6 +2024,8 @@ func (a *application) feedOf(sym string) market.Feed {
 		return a.bq
 	case market.IsExness(sym):
 		return a.exnessFeed()
+	case market.IsCtrader(sym):
+		return a.ctraderFeed()
 	case market.IsMT5(sym):
 		return a.mt5Feed()
 	case market.IsHistory(sym):
@@ -2068,6 +2150,8 @@ func byFeed(names []string) (groups [][]string) {
 			return "biquote"
 		case market.IsExness(n):
 			return "exness"
+		case market.IsCtrader(n):
+			return "ctrader"
 		case market.IsMT5(n):
 			return "mt5"
 		case market.IsHistory(n):
@@ -2097,7 +2181,7 @@ func byFeed(names []string) (groups [][]string) {
 	for _, ex := range market.Exchanges {
 		order = append(order, ex.Name, ex.Name+".P")
 	}
-	for _, s := range append(order, "yahoo", "taiwan", "east", "cnfuture", "oanda", "biquote", "exness", "mt5", "psx", "moex", "tadawul", "dse", "cryptocap") {
+	for _, s := range append(order, "yahoo", "taiwan", "east", "cnfuture", "oanda", "biquote", "exness", "ctrader", "mt5", "psx", "moex", "tadawul", "dse", "cryptocap") {
 		if g := by[s]; len(g) > 0 {
 			groups = append(groups, g)
 		}
@@ -2387,6 +2471,9 @@ func (a *application) names(sym string) (base, quote string) {
 	if code, ok := strings.CutPrefix(sym, "EXNESS:"); ok { // the account's own code: XAUUSD, XAUUSDm
 		return code, ""
 	}
+	if code, ok := strings.CutPrefix(sym, "CTRADER:"); ok { // the account's own code: EURUSD, XAUUSD
+		return code, ""
+	}
 	if code, ok := strings.CutPrefix(sym, "MT5:"); ok { // the terminal's own code: EURUSD.a, #AAPL
 		return code, ""
 	}
@@ -2455,6 +2542,9 @@ func (a *application) tick(sym string) float64 {
 	if i, ok := a.exnessByID[sym]; ok && a.exnessList[i].Tick > 0 {
 		return a.exnessList[i].Tick
 	}
+	if i, ok := a.ctraderByID[sym]; ok && a.ctraderList[i].Tick > 0 {
+		return a.ctraderList[i].Tick
+	}
 	if i, ok := a.mt5ByID[sym]; ok && a.mt5List[i].Tick > 0 {
 		return a.mt5List[i].Tick
 	}
@@ -2474,6 +2564,12 @@ func (a *application) after(sym string) string {
 		return suffix(quote) + " " + a.perpKind(sym)
 	}
 	if market.IsExness(sym) { // what the account calls it
+		if s, ok := a.infos[sym]; ok && s.Desc != "" {
+			return " " + s.Desc
+		}
+		return ""
+	}
+	if market.IsCtrader(sym) {
 		if s, ok := a.infos[sym]; ok && s.Desc != "" {
 			return " " + s.Desc
 		}
@@ -2597,6 +2693,9 @@ func (a *application) venue(sym string) string {
 	if market.IsExness(sym) {
 		return "Exness"
 	}
+	if market.IsCtrader(sym) {
+		return "cTrader"
+	}
 	if market.IsMT5(sym) {
 		return "MT5"
 	}
@@ -2636,6 +2735,9 @@ func exchangeTag(sym string) string {
 	}
 	if market.IsExness(sym) {
 		return "Exness"
+	}
+	if market.IsCtrader(sym) {
+		return "cTrader"
 	}
 	if market.IsMT5(sym) {
 		return "MT5"

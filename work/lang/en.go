@@ -2,6 +2,16 @@ package lang
 
 // en is OpenBar's words in English, by their Chinese.
 var en = map[string]string{
+	"预计毛盈亏 %s %s":          "Est. gross P&L %s %s",
+	"拖动设置止损，松开即提交":         "Drag to set stop loss, release to submit",
+	"拖动设置止盈，松开即提交":         "Drag to set take profit, release to submit",
+	"持仓或保护价格已改变，请重新核对":     "The position or its protection changed. Review it again.",
+	"请在 cTrader 中修改跟踪止损持仓": "Edit positions with a trailing stop in cTrader.",
+	"请等待最新报价后再拖动":          "Wait for a live quote before dragging.",
+	"多仓止损须低于现价，止盈须高于现价":    "For a long position, set the stop below and the target above the current price.",
+	"空仓止损须高于现价，止盈须低于现价":    "For a short position, set the stop above and the target below the current price.",
+	"手（lots）": "lots",
+	"直接修改此持仓的保护价格。": "This updates protection on the selected position.",
 	"HTTP 和 MCP 提供相同的图表、行情、Pine 脚本和绘图操作，可查询并使用界面的全部绘图工具。HTTP 通过 /api/tools 查询工具，MCP 使用下面的连接命令。": "HTTP and MCP provide the same chart, market data, Pine script, and drawing operations. Both can discover and use every UI drawing tool. HTTP lists tools at /api/tools; MCP uses the connection command below.",
 	"切换所有 A 股图表的 K 线和报价数据源":                         "Switch the candle and quote source for every A-share chart",
 	"分钟、小时和指数不复权；通达信仅提供不复权数据":                       "Intraday candles and indices are unadjusted. TDX only provides unadjusted data",

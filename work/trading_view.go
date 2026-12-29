@@ -379,6 +379,8 @@ func apiApplyLink(cfg trading.Config) (string, string) {
 		return "Coinbase International", "https://international.coinbase.com/"
 	case trading.Exness:
 		return "Exness API 密钥与 Gateway 设置", "https://www.exness-api.com/authentication/api-key-and-host-setup"
+	case trading.Ctrader:
+		return "cTrader Open API 应用", "https://openapi.ctrader.com/"
 	}
 	return "", ""
 }
@@ -399,6 +401,10 @@ func (a *application) chooseTradingProfile(exchange trading.Exchange, market tra
 }
 
 func (a *application) chooseTradingProfileByTab(exchange trading.Exchange, market trading.Market, demo bool) {
+	if exchange == trading.MT5 {
+		demo = false
+		market = trading.Perpetual
+	}
 	s := &a.trading
 	accountMode := ""
 	if exchange == trading.Bitget && s.Config.Exchange == trading.Bitget {
@@ -460,6 +466,10 @@ func (a *application) selectTradingProfile(cfg trading.Config) {
 		s.Symbol = "PF_XBTUSD"
 	} else if cfg.Exchange == trading.Exness {
 		s.Symbol = "XAUUSD"
+	} else if cfg.Exchange == trading.MT5 {
+		s.Symbol = "XAUUSD+"
+	} else if cfg.Exchange == trading.Ctrader {
+		s.Symbol = "EURUSD"
 	} else if cfg.Exchange == trading.Hyperliquid && cfg.Market == trading.Spot {
 		// Hyperliquid's tradable spot book is USDC-quoted (PURR/USDC).
 		s.Symbol = "PURRUSDC"
@@ -477,7 +487,17 @@ func (a *application) tradingClient(cfg trading.Config) (tradingAPI, error) {
 	if f := a.trading.makeClient; f != nil {
 		return f(cfg, a.bin.HTTP)
 	}
-	return trading.NewClient(cfg, a.bin.HTTP)
+	client, err := trading.NewClient(cfg, a.bin.HTTP)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Exchange == trading.Ctrader {
+		// One cTrader session per account, shared with its charts: a request
+		// does not connect and authenticate again. A renewed token is saved
+		// back by the session itself, on the main thread.
+		client.SetCtraderClient(a.ctraderAPIFor(cfg))
+	}
+	return client, nil
 }
 
 func (a *application) saveTradingProfile() {
@@ -665,12 +685,16 @@ func brokerName(e trading.Exchange) string {
 		return "Kraken Futures"
 	case trading.Exness:
 		return "Exness"
+	case trading.MT5:
+		return "MT5"
+	case trading.Ctrader:
+		return "cTrader"
 	}
 	return string(e)
 }
 
 func marketName(cfg trading.Config) string {
-	if cfg.Exchange == trading.Exness {
+	if cfg.Exchange == trading.Exness || cfg.Exchange == trading.Ctrader || cfg.Exchange == trading.MT5 {
 		return lang.T("差价合约（CFD）")
 	}
 	if cfg.Market == trading.Perpetual {
@@ -879,7 +903,7 @@ func (a *application) tradeReviewUI(action tradeAction) {
 	if action.Kind == "place" {
 		side = action.Request.Side
 	}
-	if a.trading.Pending != nil && !a.realConfirmNeeded(kind, side) {
+	if a.trading.Config.Exchange != trading.MT5 && a.trading.Pending != nil && !a.realConfirmNeeded(kind, side) {
 		a.confirmTrade()
 	}
 }
@@ -996,6 +1020,8 @@ func (a *application) tradingDialog(t *ui.Theme, k palette) {
 							{string(trading.Gate), brokerName(trading.Gate)}, {string(trading.Hyperliquid), brokerName(trading.Hyperliquid)},
 							{string(trading.Coinbase), brokerName(trading.Coinbase)}, {string(trading.Kraken), brokerName(trading.Kraken)},
 							{string(trading.Exness), brokerName(trading.Exness)},
+							{string(trading.Ctrader), brokerName(trading.Ctrader)},
+							{string(trading.MT5), brokerName(trading.MT5)},
 						}
 						activeExchange := string(s.Config.Exchange)
 						if isKrakenGroup(s.Config.Exchange) {
@@ -1003,10 +1029,9 @@ func (a *application) tradingDialog(t *ui.Theme, k palette) {
 						} else if isCoinbaseGroup(s.Config.Exchange) {
 							activeExchange = string(trading.Coinbase)
 						}
-						tradeSegments(t, k, "trade-exchange", exchanges, activeExchange, s.Busy, func(ex string) {
+						a.tradeExchangeSegments(t, k, "trade-exchange", exchanges, activeExchange, s.Busy, func(ex string) {
 							a.chooseTradingProfileByTab(trading.Exchange(ex), s.Config.Market, s.Config.Demo)
 						})
-						ui.Box().Style(mygostyle.Grow(1))
 						ui.Text(tradingAccountName(s.Config)).Style(mygostyle.FontSize(13), mygostyle.FontWeight(600), mygostyle.TextColor(t.Text), mygostyle.SingleLine(true), mygostyle.MinWidth(0))
 						ui.Text(marketName(s.Config)).Style(mygostyle.FontSize(12.5), mygostyle.TextColor(t.TextMuted), mygostyle.SingleLine(true), mygostyle.NoShrink(true))
 						tradeEnvBadge(k, s.Config.Demo)
@@ -1102,6 +1127,37 @@ type tradeOption struct{ id, label string }
 // Callers translate the labels.
 func tradeSegments(t *ui.Theme, k palette, key string, opts []tradeOption, cur string, off bool, choose func(string)) {
 	ui.Row().Style(mygostyle.NoShrink(true), mygostyle.Padding(2), mygostyle.Gap(2), mygostyle.Radius(7), mygostyle.Background(k.field)).Children(func() {
+		for _, o := range opts {
+			b := ui.ButtonBase().Key(key+"-"+o.id).Style(mygostyle.Height(28), mygostyle.Padding(0, 14, 0, 14), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Radius(5)).Label(o.label)
+			ink, weight := t.TextMuted, 500
+			switch {
+			case off:
+				b.Disabled(true)
+				ink = t.TextMuted.Alpha(0.5)
+			case o.id == cur:
+				b.Style(mygostyle.Background(k.bg), mygostyle.Shadow(mygostyle.BoxShadow{Y: 1, Blur: 2, Color: mygostyle.RGBA(0, 0, 0, 0.12)}))
+				ink, weight = t.Text, 600
+			}
+			if !off {
+				b.Style(mygostyle.Cursor(mygostyle.CursorPointer))
+			}
+			tradeChoiceLabel(b, o.label, 12.5, weight, ink, t.Text, !off && o.id != cur)
+			if !off && o.id != cur {
+				b.OnClick(func() { choose(o.id) })
+			}
+		}
+	})
+}
+
+// tradeExchangeSegments is the exchange row of the 交易所 API dialog: ten
+// exchanges no longer fit one line of a desktop window, so there they wrap;
+// on a phone they scroll sideways as tradeSegments does.
+func (a *application) tradeExchangeSegments(t *ui.Theme, k palette, key string, opts []tradeOption, cur string, off bool, choose func(string)) {
+	if a.phone {
+		tradeSegments(t, k, key, opts, cur, off, choose)
+		return
+	}
+	ui.Row().Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Padding(2), mygostyle.Gap(2), mygostyle.Wrap(true), mygostyle.Radius(7), mygostyle.Background(k.field)).Children(func() {
 		for _, o := range opts {
 			b := ui.ButtonBase().Key(key+"-"+o.id).Style(mygostyle.Height(28), mygostyle.Padding(0, 14, 0, 14), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Radius(5)).Label(o.label)
 			ink, weight := t.TextMuted, 500
@@ -1262,7 +1318,7 @@ func (a *application) tradeConfigView(t *ui.Theme, k palette) {
 			}
 			tradeField(t, "市场", func() {
 				markets := []tradeOption{{string(trading.Spot), lang.T("现货")}, {string(trading.Perpetual), lang.T("USDT 永续")}}
-				if s.Config.Exchange == trading.Exness {
+				if s.Config.Exchange == trading.Exness || s.Config.Exchange == trading.Ctrader || s.Config.Exchange == trading.MT5 {
 					markets = []tradeOption{{string(trading.Perpetual), marketName(s.Config)}}
 				} else if s.Config.Site == trading.SiteEU {
 					markets = markets[:1]
@@ -1273,6 +1329,9 @@ func (a *application) tradeConfigView(t *ui.Theme, k palette) {
 			})
 			tradeField(t, "环境", func() {
 				envs := []tradeOption{{"demo", lang.T("模拟盘")}, {"live", lang.T("实盘")}}
+				if s.Config.Exchange == trading.MT5 {
+					envs = envs[1:]
+				}
 				cur := "live"
 				if s.Config.Demo {
 					cur = "demo"
@@ -1309,20 +1368,50 @@ func (a *application) tradeConfigView(t *ui.Theme, k palette) {
 				})
 				ui.Text(lang.T("在 Exness 个人区 Key Management 的 DNS 组件里复制 Gateway 地址；私钥填 Exness 生成的 128 位十六进制，或 PKCS#8 PEM 格式的 Ed25519 私钥。配置后 EXNESS: 品种的 K 线和实时报价也用这个账户。")).Key("trade-exness-hint").Style(mygostyle.FontSize(12), mygostyle.TextColor(t.TextMuted), mygostyle.Width(mygostyle.Fill))
 			}
-			tradeField(t, "API Key", func() {
-				a.tradeTextInput(k, "trade-api-key", "API Key", &s.Config.APIKey, false, s.Busy).Style(mygostyle.Grow(1), mygostyle.MinWidth(0))
-			})
-			secretLabel := "API Secret"
-			if s.Config.Exchange == trading.Exness {
-				secretLabel = "签名私钥"
-			}
-			tradeField(t, secretLabel, func() {
-				a.tradeTextInput(k, "trade-secret", secretLabel, &s.Config.Secret, true, s.Busy).Style(mygostyle.Grow(1), mygostyle.MinWidth(0))
-			})
-			if s.Config.Exchange != trading.Binance && s.Config.Exchange != trading.Exness {
-				tradeField(t, "API Passphrase", func() {
-					a.tradeTextInput(k, "trade-passphrase", "API Passphrase", &s.Config.Passphrase, true, s.Busy).Style(mygostyle.Grow(1), mygostyle.MinWidth(0))
+			if s.Config.Exchange == trading.MT5 {
+				tradeField(t, "账户 ID", func() {
+					a.tradeTextInput(k, "trade-mt5-account", "MT5 账户 ID", &s.Config.AccountID, false, s.Busy).Style(mygostyle.Grow(1), mygostyle.MinWidth(0))
 				})
+				tradeField(t, "交易密码", func() {
+					a.tradeTextInput(k, "trade-mt5-password", "交易密码", &s.Config.Secret, true, s.Busy).Style(mygostyle.Grow(1), mygostyle.MinWidth(0))
+				})
+				ui.Text(lang.T("Bybit-Live-2 实盘。请输入 MT5 交易密码，行情只读密码不能下单。")).Style(mygostyle.FontSize(12), mygostyle.TextColor(t.TextMuted), mygostyle.Width(mygostyle.Fill))
+			} else if s.Config.Exchange == trading.Ctrader {
+				tradeField(t, "账户 ID", func() {
+					a.tradeTextInput(k, "trade-ctrader-account", "cTrader 账户 ID", &s.Config.AccountID, false, s.Busy).Placeholder("12345678").Style(mygostyle.Grow(1), mygostyle.MinWidth(0))
+				})
+				tradeField(t, "Client ID", func() {
+					a.tradeTextInput(k, "trade-ctrader-client-id", "Client ID", &s.Config.APIKey, false, s.Busy).Style(mygostyle.Grow(1), mygostyle.MinWidth(0))
+				})
+				tradeField(t, "Client Secret", func() {
+					a.tradeTextInput(k, "trade-ctrader-client-secret", "Client Secret", &s.Config.Secret, true, s.Busy).Style(mygostyle.Grow(1), mygostyle.MinWidth(0))
+				})
+				tradeField(t, "Access Token", func() {
+					a.tradeTextInput(k, "trade-ctrader-access-token", "Access Token", &s.Config.AccessToken, true, s.Busy).Style(mygostyle.Grow(1), mygostyle.MinWidth(0))
+				})
+				tradeField(t, "Refresh Token", func() {
+					a.tradeTextInput(k, "trade-ctrader-refresh-token", "Refresh Token", &s.Config.RefreshToken, true, s.Busy).Style(mygostyle.Grow(1), mygostyle.MinWidth(0))
+				})
+				ui.Text(lang.T("在 openapi.ctrader.com 的 Applications 里创建应用取得 Client ID 和 Client Secret，用 Playground 取得 Access Token 和 Refresh Token；账户 ID 是 ctidTraderAccountId，一个 cTID 下各经纪商的账户各有自己的 ID。Access Token 约 30 天过期，有 Refresh Token 时会自动续期。配置后 CTRADER: 品种的 K 线和实时报价也用这个账户。")).Key("trade-ctrader-hint").Style(mygostyle.FontSize(12), mygostyle.TextColor(t.TextMuted), mygostyle.Width(mygostyle.Fill))
+				if a.ctraderErr != "" {
+					ui.Text(lang.F("cTrader 连接失败：%s", a.ctraderErr)).Key("trade-ctrader-error").Style(mygostyle.FontSize(12), mygostyle.TextColor(k.down), mygostyle.Width(mygostyle.Fill))
+				}
+			} else {
+				tradeField(t, "API Key", func() {
+					a.tradeTextInput(k, "trade-api-key", "API Key", &s.Config.APIKey, false, s.Busy).Style(mygostyle.Grow(1), mygostyle.MinWidth(0))
+				})
+				secretLabel := "API Secret"
+				if s.Config.Exchange == trading.Exness {
+					secretLabel = "签名私钥"
+				}
+				tradeField(t, secretLabel, func() {
+					a.tradeTextInput(k, "trade-secret", secretLabel, &s.Config.Secret, true, s.Busy).Style(mygostyle.Grow(1), mygostyle.MinWidth(0))
+				})
+				if s.Config.Exchange != trading.Binance && s.Config.Exchange != trading.Exness {
+					tradeField(t, "API Passphrase", func() {
+						a.tradeTextInput(k, "trade-passphrase", "API Passphrase", &s.Config.Passphrase, true, s.Busy).Style(mygostyle.Grow(1), mygostyle.MinWidth(0))
+					})
+				}
 			}
 			if label, url := apiApplyLink(s.Config); url != "" {
 				ui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(5), mygostyle.Align(mygostyle.Center), mygostyle.Padding(mygostyle.Pad(4, 0, 0, 108).Logical())).Children(func() {
@@ -1398,6 +1487,10 @@ func tradeSymbolExample(cfg trading.Config) string {
 		example = "PF_XBTUSD"
 	case trading.Exness:
 		example = "XAUUSD"
+	case trading.MT5:
+		example = "XAUUSD+"
+	case trading.Ctrader:
+		example = "EURUSD"
 	}
 	return example
 }
@@ -1840,6 +1933,11 @@ func (a *application) tradeOrderRequest() (trading.OrderRequest, string, string,
 	if s.Kind != "market" {
 		r.Price = strings.TrimSpace(s.Price)
 	}
+	if cfg.Exchange == trading.MT5 {
+		r.MarginMode = "cross"
+		r.QuantityUnit = "base"
+		return r, input, lang.T("手（lots）"), nil
+	}
 	amount := input
 	displayUnit := lang.F("按基础币数量 · %s", trading.BaseSymbol(symbol))
 	spotMarketBuy := cfg.Market == trading.Spot && s.Side == "buy" && s.Kind == "market"
@@ -1898,7 +1996,7 @@ func (a *application) tradeOrderView(t *ui.Theme, k palette) {
 		})
 		tradeField(t, "类型", func() {
 			kinds := []tradeOption{{"market", lang.T("市价")}, {"limit", lang.T("限价")}}
-			if s.Config.Exchange == trading.Exness {
+			if s.Config.Exchange == trading.Exness || s.Config.Exchange == trading.Ctrader || s.Config.Exchange == trading.MT5 {
 				kinds = append(kinds, tradeOption{"stop", lang.T("止损挂单")})
 			}
 			tradeSegments(t, k, "trade-type", kinds, s.Kind, s.Busy, func(kind string) {
@@ -1906,8 +2004,8 @@ func (a *application) tradeOrderView(t *ui.Theme, k palette) {
 				a.publishUI()
 			})
 		})
-		exness := s.Config.Exchange == trading.Exness
-		if !exness {
+		lots := s.Config.Exchange == trading.Exness || s.Config.Exchange == trading.Ctrader || s.Config.Exchange == trading.MT5
+		if !lots {
 			tradeField(t, "数量单位", func() {
 				units := []tradeOption{{"base", lang.T("按基础币数量")}, {"quote", lang.T("按计价币金额")}}
 				tradeSegments(t, k, "trade-unit", units, s.QuantityUnit, s.Busy, func(unit string) {
@@ -1919,8 +2017,13 @@ func (a *application) tradeOrderView(t *ui.Theme, k palette) {
 		tradeField(t, "委托数量", func() {
 			a.tradeTextInput(k, "trade-amount", "委托数量", &s.Amount, false, s.Busy).Style(mygostyle.Width(200))
 			hint := lang.F("基础币 %s，计价币 %s；永续会按交易所规则自动换算，无需输入张数。", trading.BaseSymbol(s.Symbol), tradeQuoteCurrency(s.Symbol))
-			if exness {
+			if lots {
 				hint = lang.T("Exness 按手数（lots）下单，须符合品种的最小手数和手数步长。")
+				if s.Config.Exchange == trading.MT5 {
+					hint = lang.T("MT5 数量按手填写。")
+				} else if s.Config.Exchange == trading.Ctrader {
+					hint = lang.T("cTrader 按手数（lots）下单，须符合品种的最小手数和手数步长。")
+				}
 			}
 			note := ui.Text(hint).Style(mygostyle.FontSize(12), mygostyle.TextColor(t.TextMuted), mygostyle.Grow(1), mygostyle.MinWidth(0))
 			if a.phone { // under the amount, not squeezed beside it
@@ -1935,7 +2038,7 @@ func (a *application) tradeOrderView(t *ui.Theme, k palette) {
 		if s.Config.Market == trading.Spot && s.Kind == "market" && s.Side == "buy" && s.Config.Exchange == trading.Bitget {
 			ui.Text(lang.T("Bitget 现货市价买入按行情价自动换算为计价币金额提交。")).Style(mygostyle.FontSize(12), mygostyle.TextColor(k.amber), mygostyle.Padding(mygostyle.Pad(0, 0, 0, 108).Logical()))
 		}
-		if s.Config.Market == trading.Perpetual && !exness {
+		if s.Config.Market == trading.Perpetual && !lots {
 			tradeField(t, "保证金模式", func() {
 				modes := []tradeOption{{"cross", lang.T("全仓")}, {"isolated", lang.T("逐仓")}}
 				tradeSegments(t, k, "trade-margin", modes, s.MarginMode, s.Busy, func(mode string) {
@@ -1972,6 +2075,9 @@ func (a *application) tradeOrderView(t *ui.Theme, k palette) {
 // tradeQty is a position's quantity with its unit: base coins, or contracts
 // where what one holds is not known.
 func tradeQty(cfg trading.Config, p trading.Position) string {
+	if cfg.Exchange == trading.MT5 {
+		return p.Amount + " " + lang.T("手（lots）")
+	}
 	unit := "基础币"
 	if _, ok := trading.ContractFace(cfg.Exchange, cfg.Market, p.Symbol); !ok {
 		unit = "张"

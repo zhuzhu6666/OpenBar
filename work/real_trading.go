@@ -9,9 +9,11 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
+	"candle/ctrader"
 	"candle/lang"
 	"candle/market"
 	"candle/trading"
@@ -23,6 +25,7 @@ type realIdentity struct {
 }
 
 type realAction struct {
+	DraggedStop      string
 	Kind             string
 	Identity         realIdentity
 	Request          trading.OrderRequest
@@ -165,6 +168,12 @@ func (a *application) loadRealSize(id realIdentity) {
 }
 
 type realTradingState struct {
+	stopDrag                                                                           *realStopDrag
+	pnl                                                                                *ctraderPnL
+	recentFill                                                                         trading.Position
+	fillAt                                                                             time.Time
+	executionPending                                                                   bool
+	historySeq                                                                         int
 	On, ReportOpen, Writing, Querying                                                  bool
 	Config                                                                             trading.Config
 	Symbol, Chart, Kind, Amount, Price, SL, TP, PositionSide, MarginMode, QuantityUnit string
@@ -206,10 +215,24 @@ type entryTradingAPI interface {
 }
 
 func realChartSymbol(cfg trading.Config, chart string) (string, error) {
+	if cfg.Exchange == trading.MT5 || market.IsMT5(chart) {
+		code, ok := strings.CutPrefix(chart, "MT5:")
+		if !ok || code == "" || cfg.Exchange != trading.MT5 {
+			return "", errors.New(lang.T("MT5 账户只能交易 MT5 图表品种"))
+		}
+		return code, nil
+	}
 	if cfg.Exchange == trading.Exness || market.IsExness(chart) {
 		code, ok := strings.CutPrefix(chart, "EXNESS:")
 		if !ok || cfg.Exchange != trading.Exness {
 			return "", errors.New(lang.T("Exness 账户只在 EXNESS: 品种的图表上交易，EXNESS: 品种也只用 Exness 账户交易"))
+		}
+		return code, nil
+	}
+	if cfg.Exchange == trading.Ctrader || market.IsCtrader(chart) {
+		code, ok := strings.CutPrefix(chart, "CTRADER:")
+		if !ok || cfg.Exchange != trading.Ctrader {
+			return "", errors.New(lang.T("cTrader 账户只在 CTRADER: 品种的图表上交易，CTRADER: 品种也只用 cTrader 账户交易"))
 		}
 		return code, nil
 	}
@@ -277,7 +300,7 @@ func (a *application) realIdentity() (id realIdentity, err error) {
 		a.in(a.mainWindow(), func() { id, err = a.realIdentity() })
 		return id, err
 	}
-	cfg, ok := a.defaultTradingProfile()
+	cfg, ok := a.realTradingProfile()
 	if !ok {
 		return realIdentity{}, errors.New(lang.T("请先配置并选择默认交易账户"))
 	}
@@ -286,6 +309,32 @@ func (a *application) realIdentity() (id realIdentity, err error) {
 	}
 	symbol, err := realChartSymbol(cfg, a.symbol)
 	return realIdentity{cfg, symbol, a.symbol}, err
+}
+
+// realTradingProfile selects the account that can trade the active chart.
+// The saved default remains authoritative when it matches the chart. When it
+// belongs to another venue, the user's saved account for this venue is used
+// instead of rejecting an otherwise valid MT5/cTrader chart before the
+// account can be queried.
+func (a *application) realTradingProfile() (trading.Config, bool) {
+	cfg, ok := a.defaultTradingProfile()
+	if !ok {
+		return trading.Config{}, false
+	}
+	if _, err := realChartSymbol(cfg, a.symbol); err == nil {
+		return cfg, true
+	}
+	// The default account may be for another venue (for example cTrader)
+	// while an MT5 chart is active. Use the saved MT5 profile for that chart;
+	// otherwise keep the default so realIdentity can report the mismatch.
+	if market.IsMT5(a.symbol) {
+		for _, p := range a.realAccountProfiles() {
+			if p.Exchange == trading.MT5 {
+				return p, true
+			}
+		}
+	}
+	return cfg, true
 }
 
 func realTimer(ctx context.Context, tick func()) {
@@ -325,12 +374,25 @@ func (a *application) startRealPoll() {
 	})
 }
 
+func (a *application) syncTradingProfileForChart() {
+	cfg, ok := a.realTradingProfile()
+	if !ok {
+		return
+	}
+	if trading.ProfileID(a.trading.Config) == trading.ProfileID(cfg) {
+		return
+	}
+	a.trading.Config = cfg
+	a.syncTradingIdentity()
+}
+
 func (a *application) toggleRealTrading() {
 	s := &a.realTrade
 	if s.On {
 		a.stopRealTrading()
 		return
 	}
+	a.syncTradingProfileForChart()
 	id, err := a.realIdentity()
 	if err != nil {
 		s.Message = err.Error()
@@ -405,8 +467,22 @@ func (a *application) bindRealIdentity(id realIdentity) {
 	s.Editing = nil
 	a.loadRealStops(id)
 	a.loadRealSize(id)
+	if id.Config.Exchange == trading.MT5 {
+		if s.SizeMode != "fixed" {
+			s.Amount = ""
+		}
+		s.SizeMode = "fixed"
+		s.MarginMode = "cross"
+	}
+	s.fillAt = time.Time{}
+	s.executionPending = false
+	s.stopCtraderPnL()
+	s.stopDrag = nil
 	s.identity = id
 	s.Config = id.Config
+	if s.Config.Exchange != trading.MT5 && s.Kind == "stop" {
+		s.Kind = "market"
+	}
 	s.Symbol = id.Symbol
 	s.Chart = id.Chart
 	s.Balances = nil
@@ -450,6 +526,7 @@ func (a *application) syncRealIdentity() {
 
 func (a *application) realProfilesChanged() {
 	a.resetExness()
+	a.resetCtrader()
 	s := &a.realTrade
 	if !s.On {
 		return
@@ -465,6 +542,8 @@ func (a *application) stopRealTrading() {
 	a.rememberRealStops()
 	a.rememberRealSize()
 	s.On = false
+	s.stopDrag = nil
+	s.stopCtraderPnL()
 	s.Levels = nil
 	s.Pending = nil
 	s.AutoPending = nil
@@ -521,6 +600,9 @@ func (a *application) refreshRealTrading(history bool) {
 		}
 	}
 	needHistory := history || s.ReportOpen && time.Since(s.HistoryAt) > 15*time.Second
+	if id.Config.Exchange == trading.Ctrader && !s.ReportOpen && len(s.Journal.Intents) == 0 {
+		needHistory = false
+	}
 	// Leverage settings change only when the user edits them at the
 	// exchange. Refresh them on an explicit refresh or once a minute so
 	// the 2s account poll does not waste rate limit.
@@ -541,35 +623,49 @@ func (a *application) refreshRealTrading(history bool) {
 	a.spawn(func() {
 		defer orderCancel()
 		defer cancel()
-		balances, be := client.Balances(ctx)
-		// Perpetual positions are read across the whole account: strategy runs
-		// on other charts must see their own market's position to close it on
-		// an exit signal. The views filter by the active symbol already.
-		querySymbol := id.Symbol
-		if id.Config.Market == trading.Perpetual {
-			querySymbol = ""
-		}
-		positions, pe := client.Positions(ctx, querySymbol)
-		orders, oe := client.Orders(orderCtx, id.Symbol, false)
-		if oe == nil {
-			for _, symbol := range orderSymbols[1:] {
-				more, e := client.Orders(orderCtx, symbol, false)
-				if e == nil {
-					orders = append(orders, more...)
+		started := time.Now()
+		var balances []trading.Balance
+		var positions []trading.Position
+		var orders []trading.Order
+		var be, pe, oe, le, me error
+		var leverages []trading.LeverageSetting
+		var positionMode string
+		ct, ok := client.(*trading.Client)
+		fast := ok && id.Config.Exchange == trading.Ctrader
+		if fast {
+			snap := ct.CtraderSnapshot(ctx, orderSymbols)
+			balances, positions, orders = snap.Balances, snap.Positions, snap.Orders
+			be, pe, oe = snap.BalanceErr, snap.HoldingsErr, snap.HoldingsErr
+			leverages, positionMode = snap.Leverages, snap.Mode
+			le, me = snap.TraderErr, snap.TraderErr
+		} else {
+			balances, be = client.Balances(ctx)
+			// Perpetual positions are read across the whole account: strategy runs
+			// on other charts must see their own market's position to close it on
+			// an exit signal. The views filter by the active symbol already.
+			querySymbol := id.Symbol
+			if id.Config.Market == trading.Perpetual {
+				querySymbol = ""
+			}
+			positions, pe = client.Positions(ctx, querySymbol)
+			orders, oe = client.Orders(orderCtx, id.Symbol, false)
+			if oe == nil {
+				for _, symbol := range orderSymbols[1:] {
+					more, e := client.Orders(orderCtx, symbol, false)
+					if e == nil {
+						orders = append(orders, more...)
+					}
 				}
 			}
-		}
-		var leverages []trading.LeverageSetting
-		var le error
-		var positionMode string
-		var me error
-		if loadLeverage {
-			leverages, le = client.AccountLeverages(ctx, id.Symbol)
-			positionMode, me = client.PositionMode(ctx)
+
+			if loadLeverage {
+				leverages, le = client.AccountLeverages(ctx, id.Symbol)
+				positionMode, me = client.PositionMode(ctx)
+			}
 		}
 		var hist []trading.Order
 		var he error
-		if needHistory {
+		if needHistory && !fast {
 			hist, he = client.Orders(orderCtx, id.Symbol, true)
 		}
 		a.post(func() {
@@ -578,13 +674,21 @@ func (a *application) refreshRealTrading(history bool) {
 			}
 			s.Querying = false
 			s.queryStop = nil
+			if fast {
+				ctrader.LogRefresh(started, errors.Join(be, pe))
+				if s.executionPending {
+					s.executionPending = false
+					a.refreshRealTrading(true)
+					return
+				}
+			}
 			s.BalanceErr = realError(be)
 			s.PositionErr = realError(pe)
 			s.OrderErr = realError(oe)
 			if be == nil {
 				s.Balances = balances
 			}
-			if pe == nil {
+			if pe == nil && (!fast || !slices.Equal(positions, s.Positions)) {
 				s.Positions = positions
 				s.Levels = nil
 				s.Revision++
@@ -598,15 +702,36 @@ func (a *application) refreshRealTrading(history bool) {
 			if loadLeverage && me == nil {
 				s.PositionMode = positionMode
 			}
-			if oe == nil {
+			if oe == nil && (!fast || !slices.Equal(orders, s.Orders)) {
 				s.Orders = orders
 				s.Levels = nil
 				s.Revision++
 			}
+			if fast && pe == nil {
+				a.syncCtraderPnL()
+			}
 			if be == nil && pe == nil && oe == nil {
 				s.Updated = time.Now()
 			}
-			if needHistory {
+			if needHistory && fast {
+				s.historySeq++
+				seq := s.historySeq
+				a.spawn(func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancel()
+					rows, err := client.Orders(ctx, id.Symbol, true)
+					a.post(func() {
+						if s.gen != gen || s.historySeq != seq || !s.On || s.identity != id {
+							return
+						}
+						s.HistoryErr = realError(err)
+						if err == nil {
+							s.History = rows
+							s.HistoryAt = time.Now()
+						}
+					})
+				})
+			} else if needHistory {
 				s.HistoryErr = realError(he)
 				if he == nil {
 					s.History = hist
@@ -622,6 +747,23 @@ func realError(err error) string {
 		return err.Error()
 	}
 	return ""
+}
+
+// A confirmed fill can be closed before balances finish refreshing.
+// Keep the full freshness check for new risk, protection edits and automation.
+func (a *application) realCanAct(kind string, p trading.Position) bool {
+	if a.realCanWrite() {
+		return true
+	}
+	s := &a.realTrade
+	if kind != "close" || s.Config.Exchange != trading.Ctrader || s.recentFill != p || p.ID == "" || time.Since(s.fillAt) > 3*time.Second {
+		return false
+	}
+	if s.MappingErr != "" || !s.accountWritable() {
+		return false
+	}
+	id, err := a.realIdentity()
+	return err == nil && id == s.identity && slices.Contains(s.Positions, p)
 }
 
 func (a *application) realCanWrite() bool {
@@ -640,7 +782,10 @@ func (a *application) realCanWrite() bool {
 // Writing/Pending lock still serializes every order, auto or manual.
 func (a *application) realAccountReady() bool {
 	s := &a.realTrade
-	return s.On && !s.Writing && !s.GuardBusy && s.JournalErr == "" && s.BalanceErr == "" && s.PositionErr == "" && s.OrderErr == "" && !s.Updated.IsZero() && time.Since(s.Updated) <= 12*time.Second
+	return s.accountWritable() && !s.Updated.IsZero() && time.Since(s.Updated) <= 12*time.Second
+}
+func (s *realTradingState) accountWritable() bool {
+	return s.On && !s.Writing && !s.GuardBusy && s.JournalErr == "" && s.BalanceErr == "" && s.PositionErr == "" && s.OrderErr == ""
 }
 
 // realEntryPositionSide returns the positionSide the exchange accepts for a
@@ -670,7 +815,7 @@ func (a *application) reviewRealEntry(side string) {
 		return
 	}
 	price := ""
-	if s.Kind == "limit" {
+	if s.Kind == "limit" || s.Kind == "stop" {
 		price = strings.TrimSpace(s.Price)
 	}
 	amount, note := a.realOrderAmount(side, price)
@@ -682,7 +827,7 @@ func (a *application) reviewRealEntry(side string) {
 		return
 	}
 	r := trading.OrderRequest{Symbol: s.Symbol, Side: side, Type: s.Kind, Amount: amount}
-	if r.Type == "limit" {
+	if r.Type == "limit" || r.Type == "stop" {
 		r.Price = price
 	}
 	if s.Config.Market == trading.Perpetual {
@@ -712,7 +857,7 @@ func realProtectiveOrder(o trading.Order, p trading.Position) bool {
 
 func (a *application) reviewRealPosition(kind string, p trading.Position) {
 	s := &a.realTrade
-	if !a.realCanWrite() {
+	if !a.realCanAct(kind, p) {
 		return
 	}
 	old := []trading.Order{}
@@ -734,6 +879,9 @@ func (a *application) reviewRealCancel(o trading.Order) {
 // realConfirmNeeded checks the user's 下单确认 settings for one action.
 // The zero value of every flag keeps the dialog, as before the setting.
 func (a *application) realConfirmNeeded(kind, side string) bool {
+	if a.realTrade.Config.Exchange == trading.MT5 {
+		return true
+	}
 	c := a.set.OrderConfirm
 	if c.SkipAll {
 		return false
@@ -796,7 +944,7 @@ func (a *application) confirmRealTrade() {
 	// A strategy write in flight makes realCanWrite false. Keep the dialog's
 	// pending action so the user's confirmation is not silently discarded,
 	// and say why the order was not sent.
-	if !action.Auto && (!a.realCanWrite() || action.Identity != s.identity) {
+	if !action.Auto && (!a.realCanAct(action.Kind, action.Position) || action.Identity != s.identity) {
 		s.Message = lang.T("账户数据未就绪或已切换账户，确认未提交；请重新核对后再确认")
 		return
 	}
@@ -828,6 +976,10 @@ func (a *application) submitRealAction(action realAction) {
 			action.AutoDone(errors.New(msg), msg)
 		}
 	}
+	if action.Auto && action.Identity.Config.Exchange == trading.MT5 {
+		fail(lang.T("MT5 实盘仅支持手动确认下单"))
+		return
+	}
 	// Manual orders must match the active chart's identity. Strategy orders
 	// carry the run's own frozen account; switching the toolbar account must
 	// not retarget them. Require the account itself ready and still valid.
@@ -842,8 +994,23 @@ func (a *application) submitRealAction(action realAction) {
 			return
 		}
 	} else {
-		if !a.realCanWrite() || action.Identity != s.identity {
+		if !a.realCanAct(action.Kind, action.Position) || action.Identity != s.identity {
 			fail(lang.T("账户数据未就绪或已切换账户，订单未提交"))
+			return
+		}
+	}
+	if action.DraggedStop != "" {
+		if !slices.Contains(s.Positions, action.Position) {
+			fail(lang.T("持仓或保护价格已改变，请重新核对"))
+			return
+		}
+		price := action.SL
+		if action.DraggedStop == "tp" {
+			price = action.TP
+		}
+		if msg := a.stopDragError(action.Position, action.DraggedStop, realValue(price)); msg != "" {
+			fail(msg)
+			a.notify(msg, "")
 			return
 		}
 	}
@@ -893,6 +1060,8 @@ func (a *application) submitRealAction(action realAction) {
 	a.invalidateAutoAccount(action.Identity.Config)
 	if sameTradingAccount(s.Config, action.Identity.Config) {
 		s.gen++
+		s.executionPending = false
+		s.fillAt = time.Time{}
 		s.Updated = time.Time{}
 		if s.queryStop != nil {
 			s.queryStop()
@@ -901,6 +1070,7 @@ func (a *application) submitRealAction(action realAction) {
 		s.Querying = false
 	}
 	s.Writing = true
+	beforeWrite := s.Revision
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	a.spawn(func() {
 		defer cancel()
@@ -1011,7 +1181,19 @@ func (a *application) submitRealAction(action realAction) {
 				s.Rebind = false
 				a.syncRealIdentity()
 			}
-			a.refreshRealTrading(true)
+			if e == nil && action.Identity.Config.Exchange == trading.Ctrader && s.Revision == beforeWrite && (action.Kind == "close" || action.Kind == "entry" && action.Request.Type == "market") {
+				// Normally the fill starts the refresh. A missing execution event must not stall the account.
+				gen := s.gen
+				time.AfterFunc(750*time.Millisecond, func() {
+					a.post(func() {
+						if s.On && s.gen == gen && s.Revision == beforeWrite {
+							a.refreshRealTrading(true)
+						}
+					})
+				})
+			} else {
+				a.refreshRealTrading(true)
+			}
 			a.startRealGuardian()
 		})
 	})

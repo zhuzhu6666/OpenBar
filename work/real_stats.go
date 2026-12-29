@@ -140,7 +140,7 @@ func computeRealStats(cfg trading.Config, orders []trading.Order, balance, unrea
 		if qty <= 0 || price <= 0 {
 			continue
 		}
-		if cfg.Exchange == trading.Exness {
+		if cfg.Exchange == trading.Exness || cfg.Exchange == trading.Ctrader {
 			// Its positions stand side by side and are sized in lots: only its
 			// own figure says what closing one made.
 			if o.PnL == "" {

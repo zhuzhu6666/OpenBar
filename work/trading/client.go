@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"candle/ctrader"
 )
 
 type Client struct {
@@ -45,7 +47,21 @@ type Client struct {
 	// /v5/market/time endpoint and reused until it goes stale.
 	clockOffset atomic.Int64
 	clockSynced atomic.Int64
+
+	// tokenUpdate receives renewed cTrader access and refresh tokens.
+	tokenUpdate func(accessToken, refreshToken string)
+	// ctraderShared is a cTrader Open API session shared with the account's
+	// market data, so a request does not connect and authenticate again.
+	ctraderShared *ctrader.Client
+	mtWriter      func(context.Context) (mtWriter, error)
 }
+
+// SetTokenUpdate sets the callback that receives renewed cTrader tokens.
+func (c *Client) SetTokenUpdate(fn func(accessToken, refreshToken string)) { c.tokenUpdate = fn }
+
+// SetCtraderClient has cTrader requests use api, a session kept by the
+// caller, instead of connecting for each request.
+func (c *Client) SetCtraderClient(api *ctrader.Client) { c.ctraderShared = api }
 
 func (c *Client) syncVenueClock(ctx context.Context, force bool) {
 	timePath, isBinance := "", false
@@ -628,6 +644,10 @@ func (c *Client) Balances(ctx context.Context) ([]Balance, error) {
 		return c.krakenFuturesBalances(ctx)
 	case Exness:
 		return c.exnessBalances(ctx)
+	case MT5:
+		return c.mtBalances(ctx)
+	case Ctrader:
+		return c.ctraderBalances(ctx)
 	default:
 		if c.cfg.AccountMode == "unified" {
 			return c.utaBalances(ctx)
@@ -663,6 +683,10 @@ func (c *Client) Orders(ctx context.Context, symbol string, history bool) ([]Ord
 		return c.krakenFuturesOrders(ctx, symbol, history)
 	case Exness:
 		return c.exnessOrders(ctx, symbol, history)
+	case MT5:
+		return c.mtOrders(ctx, symbol, history)
+	case Ctrader:
+		return c.ctraderOrders(ctx, symbol, history)
 	default:
 		if c.cfg.AccountMode == "unified" {
 			return c.utaOrders(ctx, symbol, history)
@@ -700,6 +724,10 @@ func (c *Client) Positions(ctx context.Context, symbol string) ([]Position, erro
 		return c.krakenFuturesPositions(ctx, symbol)
 	case Exness:
 		return c.exnessPositions(ctx, symbol)
+	case MT5:
+		return c.mtPositions(ctx, symbol)
+	case Ctrader:
+		return c.ctraderPositions(ctx, symbol)
 	default:
 		if c.cfg.AccountMode == "unified" {
 			return c.utaPositions(ctx, symbol)
@@ -738,6 +766,10 @@ func (c *Client) Cancel(ctx context.Context, o Order) error {
 		return c.krakenFuturesCancel(ctx, o)
 	case Exness:
 		return c.exnessCancel(ctx, o)
+	case MT5:
+		return c.mtCancel(ctx, o)
+	case Ctrader:
+		return c.ctraderCancel(ctx, o)
 	default:
 		if c.cfg.AccountMode == "unified" {
 			return c.utaCancel(ctx, o)

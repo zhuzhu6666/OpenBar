@@ -17,6 +17,7 @@ import (
 )
 
 type realLevel struct {
+	tagWidth         float32
 	Revision         int
 	Key, Label, Kind string
 	Tone             string // "sl" = stop loss (red), "tp" = take profit (green)
@@ -156,6 +157,9 @@ func (a *application) realOrderAmount(side, price string) (string, string) {
 	s := &a.realTrade
 	if s.SizeMode != "percent" {
 		return strings.TrimSpace(s.Amount), ""
+	}
+	if s.Config.Exchange == trading.MT5 {
+		return "", lang.T("MT5 数量按手填写。")
 	}
 	pct := s.SizePct
 	if pct <= 0 || pct > 1 {
@@ -311,6 +315,39 @@ func (a *application) moveRealBar(chart ui.Size, dx, dy float32) {
 	dropAt(&a.set.RealBarX, &a.set.RealBarY, x, y, dx, dy, rw, rh)
 }
 
+func (a *application) displayPosition(p trading.Position) trading.Position {
+	s := &a.realTrade
+	if s.Config.Exchange != trading.Ctrader || s.pnl == nil {
+		return p
+	}
+	if amount, ok := s.pnl.net[p.ID]; ok {
+		p.UnrealizedPnL = strconv.FormatFloat(amount, 'f', -1, 64)
+	}
+	if price := s.pnl.client.ExitPrice(p.Symbol, p.Side == "short"); price > 0 {
+		p.MarkPrice = strconv.FormatFloat(price, 'f', -1, 64)
+		if v, ok := s.pnl.estimate(p, price); ok {
+			p.UnrealizedPnL = strconv.FormatFloat(v, 'f', -1, 64)
+		}
+	}
+	return p
+}
+
+func (a *application) realPillMoney(pnl float64) string {
+	s := &a.realTrade
+	if s.Config.Exchange != trading.Ctrader {
+		return formatCompactSignedUSD(pnl)
+	}
+	if s.pnl == nil || len(s.Balances) == 0 {
+		return "—"
+	}
+	for _, p := range s.Positions {
+		if _, ok := s.pnl.net[p.ID]; !ok {
+			return "—"
+		}
+	}
+	return a.realSignedMoney(pnl)
+}
+
 func (a *application) realBalance() (float64, float64, float64) {
 	var balance, free, pnl float64
 	quote := a.realQuote()
@@ -321,7 +358,7 @@ func (a *application) realBalance() (float64, float64, float64) {
 		}
 	}
 	for _, p := range a.realTrade.Positions {
-		pnl += realValue(p.UnrealizedPnL)
+		pnl += realValue(a.displayPosition(p).UnrealizedPnL)
 	}
 	return balance, free, pnl
 }
@@ -353,10 +390,11 @@ type autoBarStatus struct {
 }
 
 type realAccountPillState struct {
-	money string
-	pnl   float64
-	open  bool
-	side  string
+	money   string
+	pnlText string
+	pnl     float64
+	open    bool
+	side    string
 }
 
 type realStatusState struct {
@@ -401,7 +439,7 @@ func (a *application) buildRealTradingBar(t *ui.Theme, k palette, size ui.Size) 
 					side = pos.Side
 				}
 				_, _, pnl := a.realBalance()
-				return realAccountPillState{a.realMoneyShort(), pnl, a.realTrade.ReportOpen, side}
+				return realAccountPillState{a.realMoneyShort(), a.realPillMoney(pnl), pnl, a.realTrade.ReportOpen, side}
 			}, func() { a.realAccountPill(t, k, compact) })
 			replayDivider(k, compact)
 			// The order controls always stay: leverage/account, size %, 买入 /
@@ -482,9 +520,9 @@ func (a *application) realAccountPill(t *ui.Theme, k palette, compact bool) {
 	text, col := lang.F("权益 %s", a.realMoneyShort()), t.Text
 	if p := a.realAnyPosition(); p != nil {
 		if p.Side == "long" {
-			text, col = lang.F("多 %s", formatCompactSignedUSD(pnl)), k.move(pnl)
+			text, col = lang.F("多 %s", a.realPillMoney(pnl)), k.move(pnl)
 		} else {
-			text, col = lang.F("空 %s", formatCompactSignedUSD(pnl)), k.move(pnl)
+			text, col = lang.F("空 %s", a.realPillMoney(pnl)), k.move(pnl)
 		}
 	} else if compact {
 		text = a.realMoneyShort()
@@ -508,6 +546,9 @@ func (a *application) realAccountPill(t *ui.Theme, k palette, compact bool) {
 
 func (a *application) realMoneyShort() string {
 	balance, _, _ := a.realBalance()
+	if a.realTrade.Config.Exchange == trading.Ctrader {
+		return a.realMoney(balance)
+	}
 	return formatWholeUSD(balance)
 }
 
@@ -550,7 +591,7 @@ func (a *application) realGoto() {
 // realOrderControls are the order's kind, price, size and 买入 / 卖出.
 func (a *application) realOrderControls(t *ui.Theme, k palette, compact bool) {
 	s := &a.realTrade
-	kindLabel := lang.T(map[string]string{"market": "市价", "limit": "限价"}[s.Kind])
+	kindLabel := lang.T(map[string]string{"market": "市价", "limit": "限价", "stop": "止损挂单"}[s.Kind])
 	if s.Config.Market == trading.Perpetual {
 		kindLabel += " · " + s.MarginMode + " / " + realPositionModeText(s.PositionMode)
 	}
@@ -562,7 +603,7 @@ func (a *application) realOrderControls(t *ui.Theme, k palette, compact bool) {
 				ui.Text(lang.T("尚未配置 API 账户")).Style(mygostyle.FontSize(11.5), mygostyle.TextColor(t.TextMuted), mygostyle.Padding(4, 6))
 			}
 			currentID := ""
-			if cfg, ok := a.defaultTradingProfile(); ok {
+			if cfg, ok := a.realTradingProfile(); ok {
 				currentID = trading.ProfileID(cfg)
 			}
 			for _, p := range profiles {
@@ -594,7 +635,10 @@ func (a *application) realOrderControls(t *ui.Theme, k palette, compact bool) {
 	})
 	a.paperMenuButton(t, k, "real-kind", kindLabel, lang.T("订单类型与仓位模式"), &s.Kinds, nil, func() {
 		ui.Column().Style(mygostyle.Width(190), mygostyle.Padding(4), mygostyle.Gap(2)).Children(func() {
-			for _, kind := range []struct{ id, label string }{{"market", "市价"}, {"limit", "限价"}} {
+			for _, kind := range []struct{ id, label string }{{"market", "市价"}, {"limit", "限价"}, {"stop", "止损挂单"}} {
+				if kind.id == "stop" && s.Config.Exchange != trading.MT5 {
+					continue
+				}
 				paperChoice(t, k, "real-kind-"+kind.id, lang.T(kind.label), s.Kind == kind.id, s.Writing).OnClick(func() {
 					defer a.publishUI()
 					s.Kind = kind.id
@@ -607,6 +651,9 @@ func (a *application) realOrderControls(t *ui.Theme, k palette, compact bool) {
 			if s.Config.Market == trading.Perpetual {
 				replayDivider(k, false)
 				for _, mode := range []string{"cross", "isolated"} {
+					if mode == "isolated" && s.Config.Exchange == trading.MT5 {
+						continue
+					}
 					paperChoice(t, k, "real-margin-"+mode, mode, s.MarginMode == mode, s.Writing).OnClick(func() {
 						defer a.publishUI()
 						s.MarginMode = mode
@@ -630,7 +677,7 @@ func (a *application) realOrderControls(t *ui.Theme, k palette, compact bool) {
 			}
 		})
 	})
-	if s.Kind == "limit" {
+	if s.Kind == "limit" || s.Kind == "stop" {
 		a.realPriceControls(t, k, compact)
 	}
 	sizeLabel := lang.T("固定数量")
@@ -646,6 +693,9 @@ func (a *application) realOrderControls(t *ui.Theme, k palette, compact bool) {
 			})
 			replayDivider(k, false)
 			for _, p := range realSizes {
+				if s.Config.Exchange == trading.MT5 {
+					break
+				}
 				paperChoice(t, k, "real-size-"+sizeText(p), sizeText(p), s.SizeMode == "percent" && s.SizePct == p, false).OnClick(func() {
 					defer a.publishUI()
 					s.SizeMode, s.SizePct = "percent", p
@@ -912,6 +962,13 @@ func (a *application) drawRealTrading(p *ui.Painter, plot ui.Rect, y func(float6
 		if pos.Symbol != s.Symbol {
 			continue
 		}
+		if s.Config.Exchange == trading.Ctrader && pos.ID != "" {
+			for _, stop := range []struct{ tone, value string }{{"sl", pos.StopLoss}, {"tp", pos.TakeProfit}} {
+				if price := realValue(stop.value); price > 0 {
+					levels = append(levels, realLevel{Key: stop.tone + "-" + pos.ID, Kind: "stop", Tone: stop.tone, Price: price, Position: pos})
+				}
+			}
+		}
 		levels = append(levels, realLevel{Key: fmt.Sprintf("position-%d", i), Kind: "position", Price: realValue(pos.EntryPrice), Position: pos, Label: lang.F("真实持仓 %s · %s · 盈亏 %s", pos.Side, pos.Amount, pos.UnrealizedPnL)})
 	}
 	for i, o := range s.Orders {
@@ -962,7 +1019,7 @@ func (a *application) drawRealTrading(p *ui.Painter, plot ui.Rect, y func(float6
 			col = k.amber
 		}
 		if level.Kind == "position" {
-			col = k.move(realValue(level.Position.UnrealizedPnL))
+			col = k.move(realValue(a.displayPosition(level.Position).UnrealizedPnL))
 		}
 		// Stop loss is red, take profit is green, as asked; the label only
 		// carries the price, so the colour tells the two apart.
@@ -974,7 +1031,7 @@ func (a *application) drawRealTrading(p *ui.Painter, plot ui.Rect, y func(float6
 				// Paint the price tag here, in the same frame and with the very
 				// same price->pixel mapping as the line. A UI overlay would use
 				// last frame's position and drift off while zooming or panning.
-				drawRealStopTag(p, plot, yy, level.Price, col, k)
+				level.tagWidth = drawRealStopTag(p, plot, yy, stopPriceLabel(level.Position, level.Tone, level.Price), col, k)
 			}
 		}
 		if stopTag {
@@ -984,6 +1041,15 @@ func (a *application) drawRealTrading(p *ui.Painter, plot ui.Rect, y func(float6
 		} else {
 			level.Y = max(float32(48), min(yy-a.bounds.Y-11, a.plotH-230))
 		}
+	}
+	if g := s.stopDrag; g != nil && slices.Contains(s.Positions, g.position) {
+		if g.price > 0 {
+			yy := y(g.price)
+			col := realStopColor(g.tone, k.accent, k.down, k.up)
+			dash(p, plot.X, yy, plot.X+plot.W, yy, 1, col, "dashed")
+			drawRealStopTag(p, plot, yy, stopPriceLabel(g.position, g.tone, g.price), col, k)
+		}
+		return
 	}
 	if !slices.Equal(s.Levels, levels) {
 		s.Levels = levels
@@ -995,17 +1061,18 @@ func (a *application) drawRealTrading(p *ui.Painter, plot ui.Rect, y func(float6
 // against the price axis. It runs inside drawChart, in the very same frame and
 // with the very same price->pixel map as the dashed line, so zooming, panning
 // or any other chart operation can never pull the price off the line.
-func drawRealStopTag(p *ui.Painter, plot ui.Rect, yy float32, price float64, col mygostyle.Color, k palette) {
-	sp := span(strconv.FormatFloat(price, 'f', -1, 64), 11.5, col, 600)
+func drawRealStopTag(p *ui.Painter, plot ui.Rect, yy float32, text string, col mygostyle.Color, k palette) float32 {
+	sp := span(text, 11.5, col, 600)
 
 	tw, _ := paintTextSize(p, 0, sp)
 	const padX, tagH = float32(7), float32(22)
 	w := tw + 2*padX
-	x := plot.X + plot.W - axisW - 8 - w
+	x := plot.X + plot.W - 8 - w
 	// One-pixel accent frame, like the old UI pill's border.
 	p.Fill(ui.Rect{X: x - 1, Y: yy - tagH/2 - 1, W: w + 2, H: tagH + 2}, k.accent.Alpha(0.7), 5)
 	p.Fill(ui.Rect{X: x, Y: yy - tagH/2, W: w, H: tagH}, k.field, 4)
 	label(p, x+padX, yy, sp, alignStart)
+	return w
 }
 
 func (a *application) realTradingOverlay(t *ui.Theme, k palette) {
@@ -1051,7 +1118,15 @@ func (a *application) buildRealTradingOverlay(t *ui.Theme, k palette) {
 		}
 		children := func() {
 			if level.Kind == "position" {
-				a.realPositionTag(t, k, level)
+				if s.Config.Exchange == trading.Ctrader {
+					tradeCellRegion(a, func() string { return a.positionPnLText(a.displayPosition(level.Position)) }, func() { a.realPositionTag(t, k, level) })
+				} else {
+					a.realPositionTag(t, k, level)
+				}
+			} else if stopTag && s.Config.Exchange == trading.Ctrader && level.Kind == "stop" {
+				if level.tagWidth > 0 {
+					a.stopHandle(k, level.Position, level.Tone, level.tagWidth)
+				}
 			} else if stopTag {
 				// The visible pill comes from drawRealStopTag. Keep an invisible
 				// hit area so clicking the price still opens the stop editor.
@@ -1075,7 +1150,11 @@ func (a *application) buildRealTradingOverlay(t *ui.Theme, k palette) {
 				})
 			}
 			if level.Kind == "position" {
-				ui.Button(lang.T("平仓")).Key("real-level-close-" + level.Key).Style(mygostyle.FontSize(11)).Disabled(modelValue(a, func() bool { return !a.realCanWrite() })).OnClick(func() {
+				if s.Config.Exchange == trading.Ctrader && level.Position.ID != "" {
+					a.stopHandle(k, level.Position, "tp", 0)
+					a.stopHandle(k, level.Position, "sl", 0)
+				}
+				ui.Button(lang.T("平仓")).Key("real-level-close-" + level.Key).Style(mygostyle.FontSize(11)).Disabled(modelValue(a, func() bool { return !a.realCanAct("close", level.Position) })).OnClick(func() {
 					defer a.publishUI()
 					a.reviewRealPositionUI("close", level.Position)
 				})
@@ -1111,29 +1190,51 @@ func realPositionTint(p trading.Position, k palette) (mygostyle.Color, mygostyle
 	return tint, onColor(tint), side
 }
 
+func (a *application) positionPnLText(p trading.Position) string {
+	amount := "—"
+	if p.UnrealizedPnL != "" {
+		pnl := realValue(p.UnrealizedPnL)
+		if a.realTrade.Config.Exchange == trading.Ctrader {
+			if len(a.realTrade.Balances) > 0 {
+				amount = a.realSignedMoney(pnl)
+			}
+		} else {
+			amount = formatSignedUSD(pnl)
+		}
+	}
+	entry, mark := realValue(p.EntryPrice), realValue(p.MarkPrice)
+	if entry <= 0 || mark <= 0 {
+		return amount
+	}
+	pct := (mark - entry) / entry * 100
+	if p.Side == "short" {
+		pct = -pct
+	}
+	digits := 1
+	if a.realTrade.Config.Exchange == trading.Ctrader {
+		digits = 2
+	}
+	return amount + " (" + pctText(pct, digits) + ")"
+}
+
 // realPositionTag draws the open position's chart tag as a two-tone pill, like
 // the paper chart: the side and entry on a coloured field, then the live PnL
 // and its percentage. Clicking it opens 止盈止损.
 func (a *application) realPositionTag(t *ui.Theme, k palette, level realLevel) {
-	p := level.Position
+	p := a.displayPosition(level.Position)
 	pnl := realValue(p.UnrealizedPnL)
 	tint, ink, side := realPositionTint(p, k)
-	retPct := 0.0
-	entry, mark := realValue(p.EntryPrice), realValue(p.MarkPrice)
-	if entry > 0 {
-		retPct = (mark - entry) / entry * map[bool]float64{true: 1, false: -1}[p.Side == "long"] * 100
-	}
 	left := ui.ButtonBase().Key("real-level-label-"+level.Key).Style(mygostyle.Height(22), mygostyle.Padding(0, 7, 0, 7), mygostyle.NoShrink(true), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Radius(4), mygostyle.Background(tint)).Label(lang.T("修改真实止盈止损")).Disabled(a.realTrade.Writing)
 	right := ui.ButtonBase().Key("real-level-pnl-"+level.Key).Style(mygostyle.Height(22), mygostyle.Padding(0, 7, 0, 7), mygostyle.NoShrink(true), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Radius(4), mygostyle.Background(k.field)).Label(lang.T("修改真实止盈止损")).Disabled(a.realTrade.Writing)
 	left.Children(func() {
 		fixedText(ui.Span{Text: side + " " + a.commaPrice(p.Symbol, level.Price), Style: mygostyle.Of(mygostyle.FontSize(11), mygostyle.FontWeight(600), mygostyle.TextColor(ink))})
 	})
 	right.Children(func() {
-		fixedText(ui.Span{Text: formatSignedUSD(pnl) + " (" + pctText(retPct, 1) + ")", Style: mygostyle.Of(mygostyle.FontSize(11), mygostyle.FontWeight(600), mygostyle.TextColor(k.move(pnl)))})
+		fixedText(ui.Span{Text: a.positionPnLText(p), Style: mygostyle.Of(mygostyle.FontSize(11), mygostyle.FontWeight(600), mygostyle.TextColor(k.move(pnl)))})
 	})
 	submit := func() {
 		defer a.publishUI()
-		a.editRealStops(p)
+		a.editRealStops(level.Position)
 	}
 	left.OnClick(submit)
 	right.OnClick(submit)
@@ -1145,8 +1246,7 @@ func (a *application) editRealStops(p trading.Position) {
 		return
 	}
 	s := &a.realTrade
-	s.SL = ""
-	s.TP = ""
+	s.SL, s.TP = p.StopLoss, p.TakeProfit
 	for _, o := range s.Orders {
 		if !realProtectiveOrder(o, p) {
 			continue
@@ -1295,9 +1395,10 @@ func (a *application) buildRealTradingDialog(t *ui.Theme, k palette) {
 						for i, p := range s.Positions {
 							ui.Column().Key(fmt.Sprintf("real-report-position-%d", i)).Style(mygostyle.Width(mygostyle.Fill), mygostyle.Padding(12), mygostyle.Gap(6), mygostyle.Background(k.field), mygostyle.Radius(6)).Children(func() {
 								ui.Textf("%s · %s · %s", p.Symbol, p.Side, p.Amount).Style(mygostyle.FontSize(13), mygostyle.FontWeight(600))
-								ui.Text(lang.F("开仓价 %s · 标记价 %s · 未实现盈亏 %s", p.EntryPrice, p.MarkPrice, p.UnrealizedPnL)).Style(mygostyle.FontSize(12))
+								display := a.displayPosition(p)
+								ui.Text(lang.F("开仓价 %s · 标记价 %s · 未实现盈亏 %s", p.EntryPrice, cmp.Or(display.MarkPrice, "—"), cmp.Or(display.UnrealizedPnL, "—"))).Style(mygostyle.FontSize(12))
 								ui.Row().Style(mygostyle.Gap(8)).Children(func() {
-									ui.Button(lang.T("平仓")).Key(fmt.Sprintf("real-report-close-%d", i)).Disabled(modelValue(a, func() bool { return !a.realCanWrite() })).OnClick(func() {
+									ui.Button(lang.T("平仓")).Key(fmt.Sprintf("real-report-close-%d", i)).Disabled(modelValue(a, func() bool { return !a.realCanAct("close", p) })).OnClick(func() {
 										defer a.publishUI()
 										a.reviewRealPositionUI("close", p)
 									})
@@ -1438,6 +1539,9 @@ func (a *application) buildRealTradingDialog(t *ui.Theme, k palette) {
 // realUnit is what an account's order and position quantities count:
 // contracts on a perpetual sized in them, else base coins.
 func realUnit(cfg trading.Config) string {
+	if cfg.Exchange == trading.Ctrader || cfg.Exchange == trading.MT5 {
+		return lang.T("手（lots）")
+	}
 	if cfg.Market == trading.Perpetual && trading.PerpetualUsesContracts(cfg.Exchange) {
 		return lang.T("张")
 	}
@@ -1485,7 +1589,7 @@ func (a *application) realConfirmation(t *ui.Theme, k palette) {
 				ui.Text(lang.T("提交后不会自动重试；网络超时后请先查询订单状态。")).Style(mygostyle.FontSize(12), mygostyle.TextColor(t.TextMuted))
 			})
 			ui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(56), mygostyle.NoShrink(true), mygostyle.Padding(8, 24), mygostyle.Gap(10), mygostyle.Align(mygostyle.Center)).Children(func() {
-				ui.PrimaryButton(lang.T("确认提交真实交易")).Key("real-confirm-submit").Disabled(modelValue(a, func() bool { return !a.realCanWrite() })).OnClick(func() {
+				ui.PrimaryButton(lang.T("确认提交真实交易")).Key("real-confirm-submit").Disabled(modelValue(a, func() bool { return !a.realCanAct(action.Kind, action.Position) })).OnClick(func() {
 					defer a.publishUI()
 					if s.Pending == action {
 						a.confirmRealTrade()
@@ -1516,7 +1620,11 @@ func (a *application) realStopDialog(t *ui.Theme, k palette) {
 				ui.Text(position.Symbol + " · " + position.Side + " · " + position.Amount + " " + realUnit(s.identity.Config)).Style(mygostyle.FontSize(13))
 				a.tradeInput(k, "real-edit-sl", "止损触发价", &s.SL, false, s.Writing)
 				a.tradeInput(k, "real-edit-tp", "止盈触发价", &s.TP, false, s.Writing)
-				ui.Text(lang.T("先建立新的保护单，再撤销旧的保护单。")).Style(mygostyle.FontSize(12), mygostyle.TextColor(t.TextMuted))
+				hint := lang.T("先建立新的保护单，再撤销旧的保护单。")
+				if s.Config.Exchange == trading.Ctrader || s.Config.Exchange == trading.MT5 {
+					hint = lang.T("直接修改此持仓的保护价格。")
+				}
+				ui.Text(hint).Style(mygostyle.FontSize(12), mygostyle.TextColor(t.TextMuted))
 			})
 			ui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(52), mygostyle.NoShrink(true), mygostyle.Padding(8, 22)).Children(func() {
 				ui.PrimaryButton(lang.T("核对止盈止损")).Key("real-review-stops").Disabled(modelValue(a, func() bool { return !a.realCanWrite() })).OnClick(func() {
@@ -1533,7 +1641,7 @@ func (a *application) realStopDialog(t *ui.Theme, k palette) {
 }
 
 func (a *application) realQuote() string {
-	if a.realTrade.Config.Exchange == trading.Exness { // the account's currency
+	if a.realTrade.Config.Exchange == trading.Exness || a.realTrade.Config.Exchange == trading.Ctrader || a.realTrade.Config.Exchange == trading.MT5 { // the account's currency
 		if b := a.realTrade.Balances; len(b) > 0 {
 			return b[0].Asset
 		}

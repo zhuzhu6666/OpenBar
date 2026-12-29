@@ -74,7 +74,7 @@ OpenBar combines **11 global asset classes** in one instant symbol search (<kbd>
 | **Crypto market cap & dominance** | `CRYPTOCAP:BTC.D`, `CRYPTOCAP:ETH.D`, `CRYPTOCAP:TOTAL`, `CRYPTOCAP:TOTAL2`, `CRYPTOCAP:TOTAL3` | CoinMarketCap's own charts, without a key | 5 minutes and longer, back to 2013 (ETH.D and TOTAL3 to October 2020); market caps in billions of dollars. Not a published API, so it may stop working; USDT.D and OTHERS are not in it |
 | **Dhaka Stock Exchange (Bangladesh)** | `DSEBD:GP`, `DSEBD:BEXIMCO`, `DSEBD:DSEX`, `DSEBD:DS30` | [DSE Intelligence](https://stockchartbd.com/developers.php) public API, from dsebd.org | 408 shares and funds and the DSEX, DS30, DSES and CDSET indices in BDT; daily, weekly and monthly bars only, since August 2024, which can be hours or a day behind the exchange |
 | **Exness CFDs** | `EXNESS:XAUUSD`, `EXNESS:EURUSD`, `EXNESS:BTCUSD` | Your Exness account through the Exness Trader API 1.0.2 | Candles from 1 second (`S1`/`S5`/`S15`) up; live bid ticks over a signed WebSocket; set up the account in the Exchange API dialog |
-| **MetaTrader 5** | `MT5:EURUSD`, `MT5:US30.cash`, `MT5:#AAPL` | Your broker, through the MT5 terminal on the same Windows PC | Every symbol the broker has, with MT5's own candles and live bid; [needs a small bridge program](#metatrader-5) |
+| **MetaTrader 5** | MT5:XAUUSD+, MT5:EURUSD+ | Bybit-Live-2 on Windows | [Direct quotes and candles](#metatrader-5) |
 | **Local history** | `HIST:NQ`, `HIST:EURUSD` | [Minute files of your own](#local-history), on this computer | Charts and replays as far back as your files go; every longer bar is made of the minutes. Not live |
 
 <details>
@@ -213,14 +213,9 @@ Download `v0.20.14` from [GitHub Releases](https://github.com/margbug01/OpenBar/
 
 ### MetaTrader 5
 
-OpenBar reads your broker's markets from the MT5 terminal on the same Windows PC, through a small read-only Python program, [`mt5_bridge.py`](tools/mt5_bridge). It listens on `127.0.0.1` only, refuses web pages, and never trades.
+OpenBar connects directly to Bybit-Live-2 on Windows. No desktop terminal or Python service is required. For initial setup or a change of account, run [Live2.ps1](tools/Live2.ps1) in Windows PowerShell with an investor password. Verify the self-signed certificate fingerprint independently before accepting it. Credentials are encrypted with Windows DPAPI for the current user. To forget them, close the app and delete %LOCALAPPDATA%\OpenBar\Bybit-Live-2.dpapi. Press Ctrl+K, select MT5 and search for XAUUSD+.
 
-1. Open MT5, log in (a demo account works) and keep it open.
-2. Install [Python 3.12](https://www.python.org/downloads/) (64-bit), then run `pip install MetaTrader5 aiohttp tzdata`.
-3. Download [`mt5_bridge.py`](https://raw.githubusercontent.com/margbug01/OpenBar/main/tools/mt5_bridge/mt5_bridge.py) and run `python mt5_bridge.py`. Keep its window open.
-4. In OpenBar, press `Ctrl+K`, set **Exchange** to **MT5**, and pick a market.
-
-If candles are hours off from MT5's, set the broker's server time with `--server-tz`; see the [bridge's guide](tools/mt5_bridge/README.md).
+For manual trading, add an MT5 account in the trading panel using the Bybit-Live-2 login and trading password. The investor password is for quotes only. Use lots. The account is live, and MT5 orders require confirmation. If a request times out, check the broker's orders and positions before trying again.
 
 ### Local history
 

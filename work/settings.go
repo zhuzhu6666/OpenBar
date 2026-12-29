@@ -17,6 +17,7 @@ import (
 // settings are kept between runs in %APPDATA%\OpenBar\settings.json, and on
 // macOS in ~/Library/Application Support/OpenBar/settings.json.
 type settings struct {
+	CtraderVisibleBars float32 `json:",omitempty"`
 	// Layout is which of TradingView's layouts shows the charts, "" for one
 	// chart. Charts are the layout's charts, in TradingView's order, those a
 	// layout with fewer hides too; Active is the one the toolbar acts on.

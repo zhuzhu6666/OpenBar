@@ -20,6 +20,7 @@ type storedConfig struct {
 	AccountMode                string
 	Site                       string `json:",omitempty"`
 	APIKey, Secret, Passphrase string `json:",omitempty"`
+	AccessToken, RefreshToken  string `json:",omitempty"`
 	Vault                      string `json:",omitempty"`
 	Demo                       bool
 	Gateway, AccountID         string `json:",omitempty"`
@@ -28,6 +29,7 @@ type storedConfig struct {
 // credentials are an account's keys as one credential store entry holds them.
 type credentials struct {
 	APIKey, Secret, Passphrase string `json:",omitempty"`
+	AccessToken, RefreshToken  string `json:",omitempty"`
 }
 
 func vaultKey(c Config) string { return "trading:" + ProfileID(c) }
@@ -68,7 +70,7 @@ func LoadConfigs(path string, vault secret.Store) ([]Config, error) {
 	var out []Config
 	inline := false
 	for _, r := range records {
-		cfg := Config{ID: r.ID, Name: r.Name, Default: r.Default, Exchange: r.Exchange, Market: r.Market, AccountMode: r.AccountMode, Site: r.Site, APIKey: r.APIKey, Secret: r.Secret, Passphrase: r.Passphrase, Demo: r.Demo, Gateway: r.Gateway, AccountID: r.AccountID}
+		cfg := Config{ID: r.ID, Name: r.Name, Default: r.Default, Exchange: r.Exchange, Market: r.Market, AccountMode: r.AccountMode, Site: r.Site, APIKey: r.APIKey, Secret: r.Secret, Passphrase: r.Passphrase, AccessToken: r.AccessToken, RefreshToken: r.RefreshToken, Demo: r.Demo, Gateway: r.Gateway, AccountID: r.AccountID}
 		if r.Vault != "" {
 			if vault == nil {
 				return nil, errors.New("Exchange credentials are in a system credential store this machine cannot open")
@@ -79,7 +81,8 @@ func LoadConfigs(path string, vault secret.Store) ([]Config, error) {
 				return nil, errors.New("Cannot read exchange credentials from the system credential store")
 			}
 			cfg.APIKey, cfg.Secret, cfg.Passphrase = c.APIKey, c.Secret, c.Passphrase
-		} else if r.APIKey != "" || r.Secret != "" || r.Passphrase != "" {
+			cfg.AccessToken, cfg.RefreshToken = c.AccessToken, c.RefreshToken
+		} else if r.APIKey != "" || r.Secret != "" || r.Passphrase != "" || r.AccessToken != "" || r.RefreshToken != "" {
 			inline = true
 		}
 		if e := cfg.Validate(); e != nil {
@@ -134,13 +137,16 @@ func SaveConfigs(path string, configs []Config, vault secret.Store) error {
 		if e := c.Validate(); e != nil {
 			return e
 		}
-		r := storedConfig{ID: c.ID, Name: c.Name, Default: c.Default, Exchange: c.Exchange, Market: c.Market, AccountMode: c.AccountMode, Site: c.Site, APIKey: c.APIKey, Secret: c.Secret, Passphrase: c.Passphrase, Demo: c.Demo, Gateway: c.Gateway, AccountID: c.AccountID}
-		if vault != nil && (c.APIKey != "" || c.Secret != "" || c.Passphrase != "") {
-			raw, _ := json.Marshal(credentials{c.APIKey, c.Secret, c.Passphrase})
+		r := storedConfig{ID: c.ID, Name: c.Name, Default: c.Default, Exchange: c.Exchange, Market: c.Market, AccountMode: c.AccountMode, Site: c.Site, APIKey: c.APIKey, Secret: c.Secret, Passphrase: c.Passphrase, AccessToken: c.AccessToken, RefreshToken: c.RefreshToken, Demo: c.Demo, Gateway: c.Gateway, AccountID: c.AccountID}
+		if vault != nil && (c.APIKey != "" || c.Secret != "" || c.Passphrase != "" || c.AccessToken != "" || c.RefreshToken != "") {
+			raw, _ := json.Marshal(credentials{c.APIKey, c.Secret, c.Passphrase, c.AccessToken, c.RefreshToken})
 			if vault.Set(vaultKey(c), string(raw)) == nil {
-				r.APIKey, r.Secret, r.Passphrase, r.Vault = "", "", "", vault.BackendName()
+				r.APIKey, r.Secret, r.Passphrase, r.AccessToken, r.RefreshToken, r.Vault = "", "", "", "", "", vault.BackendName()
 				vaulted[vaultKey(c)] = true
 			}
+		}
+		if c.Exchange == MT5 && r.Secret != "" {
+			return errors.New("MT5 requires secure credential storage")
 		}
 		records = append(records, r)
 	}

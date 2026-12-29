@@ -37,6 +37,8 @@ func FeedMetaOf(id string) FeedMeta {
 		return FeedMeta{Source: "Biquote"}
 	case IsExness(id):
 		return FeedMeta{Source: "Exness"}
+	case IsCtrader(id):
+		return FeedMeta{Source: "cTrader"}
 	case IsMT5(id):
 		return FeedMeta{Source: "MT5"}
 	case IsHistory(id):

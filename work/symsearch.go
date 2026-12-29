@@ -77,6 +77,8 @@ func sectionLabel(key string) string {
 		return "Biquote"
 	case "exness":
 		return "Exness"
+	case "ctrader":
+		return "cTrader"
 	case "mt5":
 		return "MT5"
 	}
@@ -127,6 +129,7 @@ var searchVenues = slices.Concat([]searchVenue{
 	{option{"Oanda", "Oanda"}, "oanda"},
 	{option{"Biquote", "Biquote"}, "bq"},
 	{option{"Exness", "Exness"}, "exness"},
+	{option{"cTrader", "cTrader"}, "ctrader"},
 	{option{"MT5", "MT5"}, "mt5"},
 	{option{"CRYPTOCAP", "CoinMarketCap"}, "cap"},
 })
@@ -147,6 +150,9 @@ func symbolExchange(sym string) string {
 	}
 	if market.IsExness(sym) {
 		return "Exness"
+	}
+	if market.IsCtrader(sym) {
+		return "cTrader"
 	}
 	if market.IsMT5(sym) {
 		return "MT5"

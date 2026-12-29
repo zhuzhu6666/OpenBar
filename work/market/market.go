@@ -37,6 +37,7 @@ var (
 	_ Feed = Oanda{}
 	_ Feed = Biquote{}
 	_ Feed = Exness{}
+	_ Feed = Ctrader{}
 	_ Feed = MT5{}
 	_ Feed = History{}
 )

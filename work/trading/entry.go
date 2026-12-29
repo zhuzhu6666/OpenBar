@@ -40,7 +40,7 @@ func (c *Client) PlaceEntry(ctx context.Context, r OrderRequest, stopLoss, takeP
 				return EntryResult{}, errors.New("Stop loss and take profit must follow the entry direction")
 			}
 		}
-		if r.Type == "limit" {
+		if r.Type == "limit" || (r.Type == "stop" && c.cfg.Exchange == MT5) {
 			if r.Side == "buy" && (stopLoss != "" && compare(stopLoss, r.Price) >= 0 || takeProfit != "" && compare(takeProfit, r.Price) <= 0) ||
 				r.Side == "sell" && (stopLoss != "" && compare(stopLoss, r.Price) <= 0 || takeProfit != "" && compare(takeProfit, r.Price) >= 0) {
 				return EntryResult{}, errors.New("Stop loss and take profit must be on the correct side of the limit entry price")
@@ -97,7 +97,7 @@ func (c *Client) PlaceEntry(ctx context.Context, r OrderRequest, stopLoss, takeP
 // Coinbase International) rewrites the entry into a trigger order.
 func exchangeAttachesEntryProtection(x Exchange) bool {
 	switch x {
-	case OKX, Bitget, Bybit, Exness:
+	case OKX, Bitget, Bybit, Exness, MT5:
 		return true
 	}
 	return false
@@ -105,6 +105,12 @@ func exchangeAttachesEntryProtection(x Exchange) bool {
 
 // ReplaceProtection keeps the old exits until every replacement is acknowledged.
 func (c *Client) ReplaceProtection(ctx context.Context, p Position, old []Order, stopLoss, takeProfit string) ([]Order, error) {
+	if c.cfg.Exchange == MT5 {
+		return c.mtProtect(ctx, p, stopLoss, takeProfit)
+	}
+	if c.cfg.Exchange == Ctrader {
+		return c.ctraderProtect(ctx, p, stopLoss, takeProfit)
+	}
 	if c.cfg.Exchange == Exness { // the position's sltp order changes in place
 		return c.exnessProtect(ctx, p, stopLoss, takeProfit)
 	}

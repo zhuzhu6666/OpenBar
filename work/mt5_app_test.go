@@ -1,87 +1,76 @@
 package main
 
 import (
-	"fmt"
-	"net/http"
-	"net/http/httptest"
+	"candle/market"
+	"candle/trading"
+	"context"
+	"errors"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-
-	"candle/market"
-	"candle/trading"
 )
 
-// mt5Bridge answers as mt5_bridge.py does, and keeps the paths asked for.
-type mt5Bridge struct {
+type mt5Fixture struct {
 	mu    sync.Mutex
-	asked []string
 	down  bool
+	calls int
 }
 
-func (b *mt5Bridge) paths() []string {
+func (b *mt5Fixture) setDown(d bool) { b.mu.Lock(); defer b.mu.Unlock(); b.down = d }
+func (b *mt5Fixture) count() int     { b.mu.Lock(); defer b.mu.Unlock(); return b.calls }
+func (b *mt5Fixture) List(context.Context) ([]market.Instrument, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return slices.Clone(b.asked)
-}
-
-func (b *mt5Bridge) setDown(down bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.down = down
-}
-
-func (b *mt5Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	b.mu.Lock()
-	b.asked = append(b.asked, r.URL.Path)
-	down := b.down
-	b.mu.Unlock()
-	if down {
-		panic(http.ErrAbortHandler) // as a port nothing answers on
+	b.calls++
+	if b.down {
+		return nil, errors.New("MT5 offline")
 	}
-	switch r.URL.Path {
-	case "/symbols":
-		fmt.Fprint(w, `{"symbols":[
-			{"name":"EURUSD.a","description":"Euro vs US Dollar","path":"Forex\\Majors\\EURUSD.a","digits":5,"tick_size":0.00001,"quote":"USD"},
-			{"name":"#AAPL","description":"Apple Inc","path":"Stocks\\#AAPL","digits":2,"tick_size":0.01,"quote":"USD"},
-			{"name":"Volatility 75 Index","description":"Volatility 75 Index","path":"Synthetics\\Volatility 75 Index","digits":2,"tick_size":0.01,"quote":"USD"}]}`)
-	case "/symbol":
-		fmt.Fprintf(w, `{"name":%q,"description":"what it is","path":"","digits":2,"tick_size":0.01,"quote":"USD"}`, r.URL.Query().Get("name"))
-	case "/candles":
-		at := time.Now().Truncate(time.Hour).UnixMilli()
-		fmt.Fprintf(w, `{"candles":[{"t":%d,"o":1,"h":3,"l":1,"c":2,"v":10},{"t":%d,"o":2,"h":4,"l":2,"c":3,"v":5}]}`, at-3_600_000, at)
-	default:
-		http.NotFound(w, r)
+	var out []market.Instrument
+	for _, code := range []string{"EURUSD.a", "#AAPL", "Volatility 75 Index"} {
+		out = append(out, market.Instrument{ID: market.MT5Name(code), Code: code, Name: code, Venue: "MT5", Tick: 0.01})
 	}
+	return out, nil
 }
-
-func mt5App(t *testing.T, set settings) (*application, *mt5Bridge, chan func()) {
+func (b *mt5Fixture) Symbols(_ context.Context, n ...string) ([]market.Symbol, error) {
+	var out []market.Symbol
+	for _, v := range n {
+		out = append(out, market.Symbol{Name: v, Base: strings.TrimPrefix(v, "MT5:"), Desc: "what it is", Tick: 0.01})
+	}
+	return out, nil
+}
+func (b *mt5Fixture) Klines(context.Context, string, string, int64, int) ([]market.Bar, error) {
+	at := time.Now().Truncate(time.Hour).UnixMilli()
+	return []market.Bar{{T: at - 3600000, O: 1, H: 3, L: 1, C: 2, V: 10}, {T: at, O: 2, H: 4, L: 2, C: 3, V: 5}}, nil
+}
+func (b *mt5Fixture) Stream(ctx context.Context, _ string, _ string, _ func(market.Bar, bool, int64)) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+func (b *mt5Fixture) Watch(ctx context.Context, _ []string, _ func(market.Ticker)) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+func mt5App(t *testing.T, set settings) (*application, *mt5Fixture, chan func()) {
 	t.Helper()
-	b := &mt5Bridge{}
-	srv := httptest.NewServer(b)
-	t.Cleanup(srv.Close)
-	t.Setenv("OPENBAR_MT5_URL", srv.URL)
+	b := &mt5Fixture{}
 	a := testAppFrom(set)
+	a.mt5Source = b
 	posts := make(chan func(), 256)
 	a.post = func(fn func()) { posts <- fn }
 	a.spawn = func(fn func()) { go fn() }
 	return a, b, posts
 }
 
-// Someone with no MetaTrader never has OpenBar ask for its bridge; picking
-// MT5 in the search's exchanges does, says what to do while it is not
-// running, and lists the broker's symbols once it is.
 func TestMT5IsAskedForOnlyWhenPicked(t *testing.T) {
-	a, bridge, posts := mt5App(t, defaultSettings())
-	bridge.setDown(true)
+	a, source, posts := mt5App(t, defaultSettings())
+	source.setDown(true)
 	tt := newTester(a, false)
 	a.openSymSearch("")
 	tt.Frame()
-	if got := bridge.paths(); len(got) > 0 {
-		t.Fatalf("asked the bridge %v with no MT5 market in use", got)
+	if got := source.count(); got > 0 {
+		t.Fatalf("asked the source %v with no MT5 market in use", got)
 	}
 
 	click(t, tt, "选择交易所")
@@ -91,11 +80,11 @@ func TestMT5IsAskedForOnlyWhenPicked(t *testing.T) {
 	drainPosts(t, posts, func() bool { return a.mt5Err != "" })
 	tt.Frame()
 	tt.Frame()
-	if !strings.Contains(a.mt5Err, "mt5_bridge.py") || !tt.HasText(a.mt5Err) || !tt.HasText("设置教程") {
-		t.Fatalf("the bridge not running, the search says %q", a.mt5Err)
+	if !strings.Contains(a.mt5Err, "MT5 offline") || !tt.HasText(a.mt5Err) {
+		t.Fatalf("the source not running, the search says %q", a.mt5Err)
 	}
 
-	bridge.setDown(false)
+	source.setDown(false)
 	click(t, tt, "重试")
 	drainPosts(t, posts, func() bool { return len(a.mt5List) == 3 })
 	tt.Frame()
@@ -103,8 +92,8 @@ func TestMT5IsAskedForOnlyWhenPicked(t *testing.T) {
 	if a.mt5Err != "" || !tt.HasText("#AAPL") || !tt.HasText("Volatility 75 Index") {
 		t.Fatalf("the broker's symbols are not listed (%q)", a.mt5Err)
 	}
-	if n := len(bridge.paths()); n != 2 {
-		t.Fatalf("asked the bridge %d times, want once a click: %v", n, bridge.paths())
+	if n := source.count(); n != 2 {
+		t.Fatalf("asked the source %d times, want once a click: %v", n, source.count())
 	}
 }
 
@@ -181,5 +170,115 @@ func TestExchangeNameInAlerts(t *testing.T) {
 		if got := exchangeName(sym); got != want {
 			t.Errorf("{{exchange}} of %s is %q, want %q", sym, got, want)
 		}
+	}
+}
+
+// mt5PagedFeed serves at most max bars per request even when the caller asks
+// for MT5's full 5000-bar page, reproducing the short pages produced by
+// weekends and market closures.
+type mt5PagedFeed struct {
+	mu     sync.Mutex
+	bars   []market.Bar
+	max    int
+	limits []int
+}
+
+func (f *mt5PagedFeed) PageSize() int { return 5000 }
+func (f *mt5PagedFeed) List(context.Context) ([]market.Instrument, error) {
+	return []market.Instrument{{ID: market.MT5Name("XAUAUD+"), Code: "XAUAUD+", Venue: "MT5"}}, nil
+}
+func (f *mt5PagedFeed) Symbols(_ context.Context, names ...string) ([]market.Symbol, error) {
+	out := make([]market.Symbol, 0, len(names))
+	for _, n := range names {
+		out = append(out, market.Symbol{Name: n, Base: strings.TrimPrefix(n, "MT5:"), Tick: 0.01})
+	}
+	return out, nil
+}
+func (f *mt5PagedFeed) Klines(_ context.Context, _, _ string, end int64, limit int) ([]market.Bar, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.limits = append(f.limits, limit)
+	stop := len(f.bars)
+	for stop > 0 && end > 0 && f.bars[stop-1].T > end {
+		stop--
+	}
+	n := min(limit, f.max, stop)
+	return append([]market.Bar(nil), f.bars[stop-n:stop]...), nil
+}
+func (f *mt5PagedFeed) Stream(ctx context.Context, _, _ string, _ func(market.Bar, bool, int64)) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+func (f *mt5PagedFeed) Watch(ctx context.Context, _ []string, _ func(market.Ticker)) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+func (f *mt5PagedFeed) requests() []int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []int
+	for _, n := range f.limits {
+		if n > 1 { // day-open lookups ask for one bar and are unrelated to history paging
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func TestMT5InitialBarsAndLeftSwipeLoadOlder(t *testing.T) {
+	all := fakeBars(8000, 300_000)
+	f := &mt5PagedFeed{bars: all, max: 800}
+	a := testAppFrom(defaultSettings())
+	a.mt5Source = f
+	posts := make(chan func(), 64)
+	a.post = func(fn func()) { posts <- fn }
+	a.spawn = func(fn func()) { go fn() }
+	sym := market.MT5Name("XAUAUD+")
+	a.infos[sym] = market.Symbol{Name: sym, Base: "XAUAUD+", Tick: 0.01}
+	a.open(sym, "5m")
+	drainPosts(t, posts, func() bool { return len(a.bars) > 0 && !a.loading })
+	a.spawn = func(fn func()) { fn() }
+	tt := newTester(a, true)
+	defer tt.Close()
+
+	if len(a.bars) != 800 || a.atStart {
+		t.Fatalf("MT5 startup: %d bars, atStart=%v", len(a.bars), a.atStart)
+	}
+	if got := f.requests(); len(got) != 1 || got[0] != 5000 {
+		t.Fatalf("MT5 startup requests %v, want [5000]", got)
+	}
+	from, to := a.view.span(a.plotW, len(a.bars))
+	if n := to - from + 1; n < 249 || n > 252 {
+		t.Fatalf("MT5 visible bars %d, want about 250 (span %d..%d)", n, from, to)
+	}
+
+	for range 3 {
+		if len(f.requests()) > 1 {
+			break
+		}
+		dragPlot(tt, a, 200, 200, 600, 0)
+	}
+	if got := f.requests(); len(got) < 2 || got[1] != 5000 {
+		t.Fatalf("MT5 older request after left swipe: %v", got)
+	}
+	drainPosts(t, posts, func() bool { return !a.older && len(a.bars) > 800 })
+	tt.Frame()
+	if len(a.bars) != 1600 || a.atStart {
+		t.Fatalf("MT5 after left swipe: %d bars, atStart=%v", len(a.bars), a.atStart)
+	}
+}
+
+func TestMT5ShortPageHistoryOnlyEndsOnEmpty(t *testing.T) {
+	a := testApp()
+	a.symbol = market.MT5Name("XAUUSD+")
+	bars := fakeBars(1000, 60_000)
+	a.bars, a.atStart = append([]market.Bar(nil), bars[200:]...), false
+	a.olderCamePage(bars[:200], nil, 5000)
+	if a.atStart || len(a.bars) != 1000 {
+		t.Fatalf("MT5 short page: %d bars, atStart=%v", len(a.bars), a.atStart)
+	}
+	a.olderCamePage(nil, nil, 5000)
+	if !a.atStart {
+		t.Fatal("an empty MT5 page did not mark the start")
 	}
 }

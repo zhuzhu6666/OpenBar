@@ -70,6 +70,7 @@ func (a *application) applyProxy() {
 
 // reconnect has all that streams connect again, as through a new proxy.
 func (a *application) reconnect() {
+	a.closeCtraderClients()
 	var open []*cell
 	for _, c := range a.allCells() {
 		if c.share != nil {

@@ -50,6 +50,10 @@ func (c *Client) AccountLeverages(ctx context.Context, symbol string) ([]Leverag
 		return c.krakenFuturesLeverages(ctx, symbol)
 	case Exness:
 		return c.exnessLeverages(ctx, symbol)
+	case MT5:
+		return c.mtLeverage(ctx, symbol)
+	case Ctrader:
+		return c.ctraderLeverages(ctx, symbol)
 	default:
 		if c.cfg.AccountMode == "unified" {
 			return c.utaLeverages(ctx, symbol)
